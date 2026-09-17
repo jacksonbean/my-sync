@@ -1188,7 +1188,7 @@ func TestScanSingleFullKey(t *testing.T) {
 
 func TestTransformMetadata(t *testing.T) {
 	mtime := time.Date(2023, 3, 3, 2, 28, 56, 0, time.UTC)
-	expectedTime := "2023-03-03 02:28:56"
+	expectedTime := mtime.Local().Format("2006-01-02 15:04:05")
 
 	// rename ecs_meta_version to ecs-meta-version, keep value, drop original key
 	meta := transformMetadata(map[string]string{

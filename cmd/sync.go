@@ -302,7 +302,7 @@ func syncActionFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "checkpoint-file",
-			Usage: "store checkpoint in the local directory `DIR` instead of the destination storage (single-machine mode; requires --enable-checkpoint)",
+			Usage: "checkpoint local DIRECTORY (must be a directory, auto-created if missing; the actual checkpoint file is auto-named inside it) instead of the destination storage; single-machine mode; requires --enable-checkpoint",
 		},
 	})
 }

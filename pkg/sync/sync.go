@@ -825,7 +825,8 @@ func transformMetadata(meta map[string]string, mtime time.Time) map[string]strin
 			meta["ecs-meta-version"] = v
 		}
 	}
-	meta["last-modify-time"] = mtime.Format("2006-01-02 15:04:05")
+	// S3 等后端返回的 LastModified 是 UTC，先转换为本地时区再格式化
+	meta["last-modify-time"] = mtime.Local().Format("2006-01-02 15:04:05")
 	return meta
 }
 
