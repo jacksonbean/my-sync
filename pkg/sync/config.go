@@ -271,6 +271,9 @@ func NewConfigFromCli(c *cli.Context) *Config {
 	if cfg.CheckpointFile != "" && !cfg.EnableCheckpoint {
 		logger.Warnf("--checkpoint-file is set but --enable-checkpoint is off; checkpoint will not be used")
 	}
+	if cfg.TransformMeta && !cfg.PreserveMeta {
+		logger.Fatal("--transform-meta requires --preserve-meta")
+	}
 	for _, key := range envList() {
 		if os.Getenv(key) != "" {
 			cfg.Env[key] = os.Getenv(key)
