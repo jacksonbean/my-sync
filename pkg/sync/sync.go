@@ -2471,11 +2471,11 @@ func scanOnlyCSV(src, dst object.ObjectStorage) error {
 	if err != nil {
 		return fmt.Errorf("list destination: %w", err)
 	}
-	outputCSV.Write([]string{"source_key", "size", "source_mtime", "target_mtime", "status"})
+	outputCSV.Write([]string{"source_key", "size", "status", "source_mtime", "target_mtime"})
 
 	var total int64
 	write := func(key string, size int64, status sync_db.ObjectStatus, srcMtime, dstMtime time.Time) {
-		outputCSV.Write([]string{key, fmt.Sprintf("%d", size), formatMtime(srcMtime), formatMtime(dstMtime), string(status)})
+		outputCSV.Write([]string{key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
 	}
 
 	var scanErr error
@@ -2547,7 +2547,7 @@ func scanOnly(src, dst object.ObjectStorage) error {
 	startTime := time.Now()
 
 	if outputCSV != nil {
-		outputCSV.Write([]string{"source_key", "size", "content_type", "source_mtime", "target_mtime", "status"})
+		outputCSV.Write([]string{"source_key", "size", "content_type", "status", "source_mtime", "target_mtime"})
 	}
 
 	record := func(key string, size int64, status sync_db.ObjectStatus, isExtra bool, srcMtime, dstMtime time.Time) {
@@ -2570,7 +2570,7 @@ func scanOnly(src, dst object.ObjectStorage) error {
 			_ = syncDbService.RecordObject(rec)
 		}
 		if outputCSV != nil {
-			outputCSV.Write([]string{key, fmt.Sprintf("%d", size), "", formatMtime(srcMtime), formatMtime(dstMtime), string(status)})
+			outputCSV.Write([]string{key, fmt.Sprintf("%d", size), "", string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
 		}
 	}
 
