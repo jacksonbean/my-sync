@@ -227,6 +227,10 @@ func syncActionFlags() []cli.Flag {
 			Name:  "fix-meta",
 			Usage: "fix Content-Type and metadata on destination without re-copying data (same-size objects only)",
 		},
+		&cli.BoolFlag{
+			Name:  "flatten",
+			Usage: "put all objects at the root of destination using their basename, ignoring source directory structure (conflicting basenames are reported as failed)",
+		},
 		&cli.StringFlag{
 			Name:  "gate-table",
 			Usage: "custom table name for two-layer gate sync records (default: auto-generated from src and dst hash). Use this to share gate records across sync runs or multiple workers.",
@@ -604,6 +608,28 @@ func doSync(c *cli.Context) error {
 	}
 	if !config.ScanSingle && strings.HasSuffix(srcURL, "/") != strings.HasSuffix(dstURL, "/") {
 		logger.Fatalf("SRC and DST should both end with path separator or not!")
+	}
+	if c.Bool("flatten") {
+		// Flatten is a standalone Head-driven mode: destination keys cannot be
+		// mapped back to original source paths, so modes that iterate or verify
+		// the destination are unsupported. Worker processes would each hold a
+		// partial conflict map, missing conflicts. --start/--end,
+		// --checkpoint-file/--enable-checkpoint and --files-from are silently
+		// ignored by flatten, so reject them.
+		for _, f := range []string{"delete-dst", "delete-src", "delete-src-after", "check-all", "check-new", "scan", "scan-single", "double-check", "fix-meta", "dirs", "worker", "manager", "start", "end", "checkpoint-file", "enable-checkpoint", "files-from"} {
+			if c.IsSet(f) {
+				return fmt.Errorf("--flatten cannot be used with --%s", f)
+			}
+		}
+	}
+	if c.Bool("fix-meta") {
+		// Fix-meta is a standalone Head-driven mode; checkpoint and file-list
+		// inputs are silently ignored by it, so reject them.
+		for _, f := range []string{"enable-checkpoint", "checkpoint-file", "files-from"} {
+			if c.IsSet(f) {
+				return fmt.Errorf("--fix-meta cannot be used with --%s", f)
+			}
+		}
 	}
 	switch config.Style {
 	case "path":

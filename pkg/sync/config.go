@@ -91,6 +91,7 @@ type Config struct {
 	DbRecordStatus       []string
 	DoubleCheck          bool
 	FixMeta              bool
+	Flatten              bool
 
 	rules          []rule
 	concurrentList chan int              `json:"-"`
@@ -253,6 +254,7 @@ func NewConfigFromCli(c *cli.Context) *Config {
 		DbRecordStatus:       c.StringSlice("db-record-status"),
 		DoubleCheck:          c.Bool("double-check"),
 		FixMeta:              c.Bool("fix-meta"),
+		Flatten:              c.Bool("flatten"),
 		Env:                  make(map[string]string),
 	}
 	if !c.IsSet("max-size") {

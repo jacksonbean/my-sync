@@ -802,14 +802,7 @@ func getSrcMeta(src object.ObjectStorage, key string) (object.ObjectMeta, bool) 
 	if err != nil {
 		return object.ObjectMeta{}, false
 	}
-	metadata := srcObj.Metadata()
-	if transformMeta {
-		metadata = transformMetadata(metadata, srcObj.Mtime())
-	}
-	return object.ObjectMeta{
-		ContentType: srcObj.ContentType(),
-		Metadata:    metadata,
-	}, true
+	return srcMetaOf(srcObj), true
 }
 
 // transformMetadata renames the ecs_meta_version key to ecs-meta-version and
@@ -1200,6 +1193,43 @@ func InitForCopyData() {
 	progress := utils.NewProgress(true)
 	copied = progress.AddCountSpinner("Copied objects")
 	copiedBytes = progress.AddByteSpinner("Copied bytes")
+}
+
+// initBandwidthLimiter creates the mixed bandwidth limiter (local --bwlimit and
+// optional global traffic-control) and starts the traffic-control polling
+// goroutine. Returns the channel that stops the poller; the caller must close
+// it when done (the normal pipeline closes it in syncExitFunc).
+func initBandwidthLimiter(config *Config) chan struct{} {
+	var localLimit *ratelimit.Bucket
+	if config.BWLimit > 0 {
+		bps := float64(config.BWLimit*1e6/8) * 0.85 // 15% overhead
+		localLimit = ratelimit.NewBucketWithRate(bps, int64(bps)/10)
+	}
+	var gLimit *globalLimit
+	var checkBalanceDone chan struct{}
+	if config.TrafficControlURL != "" {
+		gLimit = &globalLimit{address: config.TrafficControlURL}
+		checkBalanceDone = make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(time.Millisecond * 10)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					gLimit.checkBalance()
+				case <-checkBalanceDone:
+					return
+				}
+			}
+		}()
+	}
+	if localLimit != nil || gLimit != nil {
+		limiter = &mixedLimiter{
+			global: gLimit,
+			local:  localLimit,
+		}
+	}
+	return checkBalanceDone
 }
 
 func CopyData(src, dst object.ObjectStorage, key string, size int64, calChksum bool) (uint32, error) {
@@ -2702,7 +2732,10 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	}
 
 	// ---- 双层门卫初始化 ----
-	if config.DbDSN != "" && !config.Scan && !config.ScanSingle {
+	if config.DbDSN != "" && !config.Scan && !config.ScanSingle && !config.FixMeta && !config.Flatten {
+		// The Head-driven standalone modes (fix-meta/flatten) bypass the listing
+		// merge join entirely, so they never produce gate records; initializing
+		// the gate for them would only create an unused table.
 		table := sync_db.ResolveGateTableName(config.GateTable, src.String(), dst.String())
 		gs, err := sync_db.NewGateService(config.DbDSN, table)
 		if err != nil {
@@ -2772,7 +2805,36 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	// return before the normal sync pipeline starts producers/workers.
 	if config.FixMeta {
 		logger.Infof("Running fix-meta mode...")
-		return fixMetaOnly(src, dst)
+		if syncDbService != nil {
+			if err := syncDbService.StartJob(sync_db.JobInfo{
+				ID:        syncDbJobID,
+				SrcURL:    src.String(),
+				DstURL:    dst.String(),
+				StartTime: time.Now(),
+				Status:    sync_db.JobRunning,
+			}); err != nil {
+				return fmt.Errorf("failed to start fix-meta db job: %w", err)
+			}
+		}
+		return fixMetaOnly(src, dst, config)
+	}
+
+	// Flatten mode: copy everything to the destination root by basename.
+	// Head-driven like fix-meta, so it also bypasses the listing merge join.
+	if config.Flatten {
+		logger.Infof("Running flatten mode...")
+		if syncDbService != nil {
+			if err := syncDbService.StartJob(sync_db.JobInfo{
+				ID:        syncDbJobID,
+				SrcURL:    src.String(),
+				DstURL:    dst.String(),
+				StartTime: time.Now(),
+				Status:    sync_db.JobRunning,
+			}); err != nil {
+				return fmt.Errorf("failed to start flatten db job: %w", err)
+			}
+		}
+		return flattenOnly(src, dst, config)
 	}
 
 	// Start db job for normal sync
@@ -2870,39 +2932,11 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	tasks := make(chan object.Object, bufferSize)
 	wg := sync.WaitGroup{}
 	concurrent = make(chan int, config.Threads)
-	var localLimit *ratelimit.Bucket
-	if config.BWLimit > 0 {
-		bps := float64(config.BWLimit*1e6/8) * 0.85 // 15% overhead
-		localLimit = ratelimit.NewBucketWithRate(bps, int64(bps)/10)
-	}
-	var gLimit *globalLimit
-	var checkBalanceDone chan struct{}
 	var pendingDone chan struct{}
 	var progressDone chan struct{}
 	var dbProgressDone chan struct{}
 	var failureDone chan struct{}
-	if config.TrafficControlURL != "" {
-		gLimit = &globalLimit{address: config.TrafficControlURL}
-		checkBalanceDone = make(chan struct{})
-		go func() {
-			ticker := time.NewTicker(time.Millisecond * 10)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					gLimit.checkBalance()
-				case <-checkBalanceDone:
-					return
-				}
-			}
-		}()
-	}
-	if localLimit != nil || gLimit != nil {
-		limiter = &mixedLimiter{
-			global: gLimit,
-			local:  localLimit,
-		}
-	}
+	checkBalanceDone := initBandwidthLimiter(config)
 
 	// nohup/管道等无 TTY 场景也走文本进度：否则进度条输出被静默丢弃，
 	// 后台运行（nohup）时看不到任何进度信息。
@@ -3330,58 +3364,422 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	return syncExitFunc()
 }
 
-// fixMetaOnly fixes Content-Type and metadata on destination without re-copying data.
-func fixMetaOnly(src, dst object.ObjectStorage) error {
+// srcMetaOf builds the metadata to write for a headed source object, applying
+// --transform-meta.
+func srcMetaOf(srcObj object.Object) object.ObjectMeta {
+	metadata := srcObj.Metadata()
+	if transformMeta {
+		metadata = transformMetadata(metadata, srcObj.Mtime())
+	}
+	return object.ObjectMeta{
+		ContentType: srcObj.ContentType(),
+		Metadata:    metadata,
+	}
+}
+
+// headWithRetry heads key on the given storage for the Head-driven modes
+// (fix-meta, flatten, double-check), which lean on Head for every decision
+// while Head is the only operation without any retry: the s3 SDK retryer is
+// disabled (RetryMaxAttempts=1) and the data path retries via try(3) instead.
+// A not-found result is definitive and short-circuits without retrying, so the
+// common first-run path (most objects 404) pays no retry overhead; other
+// errors (throttling, timeouts) are retried via try and, once exhausted,
+// returned instead of being guessed as "not exists" -- treating them as
+// not-exists would make --ignore-existing overwrite existing objects, and in
+// fix-meta an unreadable source would be taken as "no metadata".
+func headWithRetry(store object.ObjectStorage, key string) (obj object.Object, notExists bool, err error) {
+	err = try(3, func() error {
+		o, e := store.Head(ctx, key)
+		if os.IsNotExist(e) {
+			notExists = true
+			return nil
+		}
+		if e == nil {
+			obj = o
+		}
+		return e
+	})
+	return
+}
+
+// recordModeObject 直接调用 RecordObject 写独立模式（fix-meta/flatten）明细，
+// 不经过 dbRecordStatusSet 白名单（与 scanOnly/scanSingle 一致，见
+// parseDbRecordStatus 注释），保证 --db 下全部结果落库。
+func recordModeObject(sourceKey, targetKey string, size int64, startTime time.Time, status sync_db.ObjectStatus, errMsg string) {
+	if syncDbService == nil {
+		return
+	}
+	_ = syncDbService.RecordObject(sync_db.ObjectRecord{
+		JobID:     syncDbJobID,
+		SourceKey: sourceKey,
+		TargetKey: targetKey,
+		Size:      size,
+		Status:    status,
+		ErrorMsg:  errMsg,
+		StartTime: startTime,
+		EndTime:   time.Now(),
+	})
+}
+
+// claimLimit atomically claims one slot of --limit, mirroring the produce-side
+// CAS loop in the normal pipeline. A negative limit means unlimited.
+func claimLimit(config *Config) bool {
+	if atomic.LoadInt64(&config.Limit) < 0 {
+		return true
+	}
+	for {
+		cur := atomic.LoadInt64(&config.Limit)
+		if cur <= 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&config.Limit, cur, cur-1) {
+			return true
+		}
+	}
+}
+
+// fixMetaOnly rewrites Content-Type and user metadata on same-size destination
+// objects by re-uploading the data from the source with the source metadata.
+func fixMetaOnly(src, dst object.ObjectStorage, config *Config) error {
+	mp, ok := dst.(object.MetadataPutter)
+	if !ok {
+		return fmt.Errorf("fix-meta: destination %s does not support PutWithMeta", dst)
+	}
 	srcObjects, err := listAll(src, "", "", "", true, true)
 	if err != nil {
 		return err
 	}
-	var fixed, skipped, errors int64
+	rules := config.rules
+	if len(rules) == 0 && len(config.Exclude) > 0 {
+		rules = parseIncludeRules(os.Args)
+	}
+	var fixed, skipped, missing, errCount, handled int64
+	// listFailed tracks the nil sentinel that listAll sends when listing fails
+	// mid-way (pagination error after retries, or out-of-order keys); declared
+	// here so the EndJob defer below can see the final state.
+	var listFailed atomic.Bool
+	// aborted is set once --max-failure is reached; workers then drain the
+	// listing without processing so the listing goroutine is not left blocked.
+	var aborted atomic.Bool
 	startTime := time.Now()
-	for obj := range srcObjects {
-		if obj == nil {
-			break
+	defer func() {
+		if syncDbService != nil {
+			_ = syncDbService.Close()
+			jobStatus := sync_db.JobCompleted
+			if errCount > 0 || listFailed.Load() {
+				jobStatus = sync_db.JobFailed
+			}
+			_ = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
+				ID:             syncDbJobID,
+				Status:         jobStatus,
+				EndTime:        time.Now(),
+				TotalObjects:   handled,
+				CopiedObjects:  fixed,
+				SkippedObjects: skipped,
+				FailedObjects:  errCount,
+				DeletedObjects: missing,
+			})
 		}
+	}()
+	// fixOne 返回本次处理的状态与错误信息（用于 DB 明细）。
+	fixOne := func(obj object.Object) (sync_db.ObjectStatus, string) {
 		key := obj.Key()
-		srcMeta, _ := getSrcMeta(src, key)
-		dstObj, dstErr := dst.Head(ctx, key)
-		if dstErr != nil {
-			errors++
-			continue
+		dstObj, notExists, headErr := headWithRetry(dst, key)
+		if headErr != nil {
+			return sync_db.StatusFailed, fmt.Sprintf("head dst %s: %s", key, headErr)
+		}
+		if notExists {
+			return sync_db.StatusMissing, "not found on destination"
 		}
 		if dstObj.Size() != obj.Size() {
-			skipped++
-			continue
+			return sync_db.StatusDiffers, fmt.Sprintf("size differs: src %d, dst %d", obj.Size(), dstObj.Size())
 		}
+		// Head src only when dst exists with the same size, so that missing or
+		// size-mismatched objects cost no extra src request.
+		srcObj, srcGone, srcHeadErr := headWithRetry(src, key)
+		if srcHeadErr != nil {
+			// An unreadable source must not be taken as "no metadata": a re-put
+			// with a zero ObjectMeta strips the destination's user metadata and
+			// replaces its Content-Type with a guessed one.
+			return sync_db.StatusFailed, fmt.Sprintf("head src %s: %s", key, srcHeadErr)
+		}
+		if srcGone {
+			return sync_db.StatusFailed, fmt.Sprintf("source object %s is gone", key)
+		}
+		srcMeta := srcMetaOf(srcObj)
 		// Check if metadata differs
 		dstCT := dstObj.ContentType()
 		srcCT := srcMeta.ContentType
 		if dstCT == srcCT {
-			skipped++
-			continue
+			return sync_db.StatusMatches, ""
+		}
+		if srcCT == "" {
+			// A source that exposes no Content-Type (e.g. file://) can't tell
+			// what to write; re-putting would only drop dst's user metadata.
+			return sync_db.StatusFailed, "source object has no Content-Type to copy"
+		}
+		if config.Dry {
+			// stop before any Get/Put: a dry run must not touch the destination
+			logger.Infof("Dry-run: fix metadata of %s (ContentType %q -> %q)", key, dstCT, srcCT)
+			return sync_db.StatusMetaFixed, ""
 		}
 		// Re-put with explicit metadata. A self CopyObject is not reliable here:
 		// with MetadataDirectiveCopy it preserves the old metadata and can report
 		// success without changing Content-Type.
-		mp, ok := dst.(object.MetadataPutter)
-		if !ok {
-			logger.Warnf("fix-meta: destination does not support PutWithMeta for %s", key)
-			errors++
-			continue
-		}
 		reader, getErr := src.Get(ctx, key, 0, obj.Size())
 		if getErr != nil {
-			errors++
-			continue
+			return sync_db.StatusFailed, getErr.Error()
 		}
-		if putErr := mp.PutWithMeta(ctx, key, reader, object.ObjectMeta{ContentType: srcCT, Metadata: srcMeta.Metadata}); putErr == nil {
-			fixed++
-		} else {
-			errors++
+		defer reader.Close()
+		if putErr := mp.PutWithMeta(ctx, key, reader, object.ObjectMeta{ContentType: srcCT, Metadata: srcMeta.Metadata}); putErr != nil {
+			return sync_db.StatusFailed, putErr.Error()
 		}
-		reader.Close()
+		return sync_db.StatusMetaFixed, ""
 	}
-	logger.Infof("Fix-meta complete: fixed %d, skipped %d, errors %d in %s", fixed, skipped, errors, time.Since(startTime))
+	threads := config.Threads
+	if threads <= 0 {
+		threads = 10
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < threads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for obj := range srcObjects {
+				if obj == nil {
+					listFailed.Store(true)
+					continue
+				}
+				if aborted.Load() {
+					continue
+				}
+				if !filterKey(obj, startTime, rules, config) {
+					continue
+				}
+				if !claimLimit(config) {
+					continue
+				}
+				objStart := time.Now()
+				status, errMsg := fixOne(obj)
+				switch status {
+				case sync_db.StatusMetaFixed:
+					atomic.AddInt64(&fixed, 1)
+				case sync_db.StatusMatches, sync_db.StatusDiffers:
+					atomic.AddInt64(&skipped, 1)
+				case sync_db.StatusMissing:
+					// not on destination is a scan-like outcome, not a failure:
+					// accounted separately so it neither fails the job nor the
+					// process (consistent with scanOnly's EndJob mapping).
+					atomic.AddInt64(&missing, 1)
+				default:
+					atomic.AddInt64(&errCount, 1)
+				}
+				recordModeObject(obj.Key(), obj.Key(), obj.Size(), objStart, status, errMsg)
+				if status == sync_db.StatusFailed && config.MaxFailure > 0 && atomic.LoadInt64(&errCount) >= config.MaxFailure {
+					aborted.Store(true)
+				}
+				if n := atomic.AddInt64(&handled, 1); n%1000 == 0 {
+					logger.Infof("Fix-meta progress: %d handled, %d fixed, %d skipped, %d missing, %d errors in %s",
+						n, atomic.LoadInt64(&fixed), atomic.LoadInt64(&skipped), atomic.LoadInt64(&missing), atomic.LoadInt64(&errCount), time.Since(startTime))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	duration := time.Since(startTime)
+	logger.Infof("Fix-meta complete: handled %d, fixed %d, skipped %d, missing %d, errors %d in %s (%.1f obj/s)",
+		handled, fixed, skipped, missing, errCount, duration, float64(handled)/duration.Seconds())
+	if aborted.Load() {
+		return fmt.Errorf("fix-meta: aborted after %d failures (--max-failure=%d), %d objects handled",
+			atomic.LoadInt64(&errCount), config.MaxFailure, atomic.LoadInt64(&handled))
+	}
+	if errCount > 0 {
+		return fmt.Errorf("fix-meta: failed to handle %d objects", errCount)
+	}
+	if listFailed.Load() {
+		return fmt.Errorf("listing source failed, only %d objects were handled", atomic.LoadInt64(&handled))
+	}
+	return nil
+}
+
+// flattenSrcView presents a source ObjectStorage whose objects are addressed
+// by basename: Get/Head translate a flat key back to the original source key
+// recorded during listing, so copyData can copy original->flat with one key.
+type flattenSrcView struct {
+	object.ObjectStorage
+	orig *sync.Map // flat key -> original source key
+}
+
+func (v *flattenSrcView) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	if o, ok := v.orig.Load(key); ok {
+		key = o.(string)
+	}
+	return v.ObjectStorage.Get(ctx, key, off, limit, getters...)
+}
+
+func (v *flattenSrcView) Head(ctx context.Context, key string) (object.Object, error) {
+	if o, ok := v.orig.Load(key); ok {
+		key = o.(string)
+	}
+	return v.ObjectStorage.Head(ctx, key)
+}
+
+// flattenOnly copies src into dst with every object placed at the destination
+// root under its basename. Decisions are Head-driven instead of the listing
+// merge join (source keys and flattened destination keys live in different key
+// spaces and cannot be merged), keeping the usual meanings of
+// --ignore-existing / -u / --force-update / default size comparison.
+// Different source keys sharing one basename are reported as failed.
+func flattenOnly(src, dst object.ObjectStorage, config *Config) error {
+	srcObjects, err := listAll(src, "", "", "", true, true)
+	if err != nil {
+		return err
+	}
+	rules := config.rules
+	if len(rules) == 0 && len(config.Exclude) > 0 {
+		rules = parseIncludeRules(os.Args)
+	}
+	view := &flattenSrcView{ObjectStorage: src, orig: &sync.Map{}}
+	var copied, skipped, errCount, handled int64
+	// listFailed tracks the nil sentinel that listAll sends when listing fails
+	// mid-way (pagination error after retries, or out-of-order keys); declared
+	// here so the EndJob defer below can see the final state.
+	var listFailed atomic.Bool
+	// aborted is set once --max-failure is reached; workers then drain the
+	// listing without processing so the listing goroutine is not left blocked.
+	var aborted atomic.Bool
+	startTime := time.Now()
+	defer func() {
+		if syncDbService != nil {
+			_ = syncDbService.Close()
+			jobStatus := sync_db.JobCompleted
+			if errCount > 0 || listFailed.Load() {
+				jobStatus = sync_db.JobFailed
+			}
+			_ = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
+				ID:             syncDbJobID,
+				Status:         jobStatus,
+				EndTime:        time.Now(),
+				TotalObjects:   handled,
+				CopiedObjects:  copied,
+				SkippedObjects: skipped,
+				FailedObjects:  errCount,
+			})
+		}
+	}()
+	flattenOne := func(obj object.Object) (sync_db.ObjectStatus, string) {
+		orig := obj.Key()
+		flat := path.Base(orig)
+		if prev, loaded := view.orig.LoadOrStore(flat, orig); loaded && prev.(string) != orig {
+			return sync_db.StatusFailed, fmt.Sprintf("flatten conflict: %q and %q share the same basename %q", orig, prev, flat)
+		}
+		dstObj, notExists, headErr := headWithRetry(dst, flat)
+		if headErr != nil {
+			return sync_db.StatusFailed, fmt.Sprintf("head dst %s: %s", flat, headErr)
+		}
+		if notExists {
+			if config.Existing {
+				return sync_db.StatusSkipped, "not on destination (--existing)"
+			}
+		} else {
+			if config.IgnoreExisting {
+				return sync_db.StatusSkipped, ""
+			}
+			needCopy := config.ForceUpdate ||
+				(config.Update && obj.Mtime().Unix() > dstObj.Mtime().Unix()) ||
+				(!config.Update && obj.Size() != dstObj.Size())
+			if !needCopy {
+				return sync_db.StatusSkipped, ""
+			}
+		}
+		if config.Dry {
+			logger.Infof("Dry-run: copy %s -> %s", orig, flat)
+			return sync_db.StatusCopied, ""
+		}
+		if _, err := copyData(view, dst, flat, obj.Size(), obj.Mtime(), false, nil); err != nil {
+			return sync_db.StatusFailed, err.Error()
+		}
+		if mc, ok := dst.(object.MtimeChanger); ok {
+			if err := mc.Chtimes(flat, obj.Mtime()); err != nil && !errors.Is(err, utils.ErrNotSUP) {
+				logger.Warnf("Update mtime of %s: %s", flat, err)
+			}
+		}
+		return sync_db.StatusCopied, ""
+	}
+	threads := config.Threads
+	if threads <= 0 {
+		threads = 10
+	}
+	// copyData relies on these globals (doCopySingle0's concurrency slot,
+	// withProgress' copiedBytes), which the normal pipeline initializes after
+	// the flatten branch has already returned; do it here like InitForCopyData.
+	concurrent = make(chan int, threads)
+	progress := utils.NewProgress(true)
+	copiedBytes = progress.AddByteSpinner("Copied bytes")
+	defer progress.Done()
+	// Honor --bwlimit / --traffic-control-url like the normal pipeline does;
+	// stop the traffic-control poller goroutine on return.
+	if checkBalanceDone := initBandwidthLimiter(config); checkBalanceDone != nil {
+		defer close(checkBalanceDone)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < threads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for obj := range srcObjects {
+				if obj == nil {
+					listFailed.Store(true)
+					continue
+				}
+				if aborted.Load() {
+					continue
+				}
+				if !config.Dirs && obj.IsDir() {
+					continue
+				}
+				if !filterKey(obj, startTime, rules, config) {
+					continue
+				}
+				if !claimLimit(config) {
+					continue
+				}
+				objStart := time.Now()
+				status, errMsg := flattenOne(obj)
+				switch status {
+				case sync_db.StatusCopied:
+					atomic.AddInt64(&copied, 1)
+				case sync_db.StatusSkipped:
+					atomic.AddInt64(&skipped, 1)
+				default:
+					atomic.AddInt64(&errCount, 1)
+					logger.Errorf("Flatten %s: %s", obj.Key(), errMsg)
+				}
+				recordModeObject(obj.Key(), path.Base(obj.Key()), obj.Size(), objStart, status, errMsg)
+				if status == sync_db.StatusFailed && config.MaxFailure > 0 && atomic.LoadInt64(&errCount) >= config.MaxFailure {
+					aborted.Store(true)
+				}
+				if n := atomic.AddInt64(&handled, 1); n%1000 == 0 {
+					logger.Infof("Flatten progress: %d handled, %d copied, %d skipped, %d errors in %s",
+						n, atomic.LoadInt64(&copied), atomic.LoadInt64(&skipped), atomic.LoadInt64(&errCount), time.Since(startTime))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	duration := time.Since(startTime)
+	logger.Infof("Flatten complete: handled %d, copied %d, skipped %d, errors %d in %s (%.1f obj/s)",
+		handled, copied, skipped, errCount, duration, float64(handled)/duration.Seconds())
+	if aborted.Load() {
+		return fmt.Errorf("flatten: aborted after %d failures (--max-failure=%d), %d objects handled",
+			atomic.LoadInt64(&errCount), config.MaxFailure, atomic.LoadInt64(&handled))
+	}
+	if errCount > 0 {
+		return fmt.Errorf("failed to handle %d objects", errCount)
+	}
+	if listFailed.Load() {
+		return fmt.Errorf("listing source failed, only %d objects were handled", atomic.LoadInt64(&handled))
+	}
 	return nil
 }
 
@@ -3397,8 +3795,11 @@ func doubleCheckPass0(src, dst object.ObjectStorage) error {
 			break
 		}
 		key := obj.Key()
-		dstObj, dstErr := dst.Head(ctx, key)
-		if dstErr == nil && dstObj.Size() == obj.Size() {
+		dstObj, notExists, headErr := headWithRetry(dst, key)
+		if headErr != nil {
+			logger.Errorf("Double-check: failed to head %s: %s", key, headErr)
+		}
+		if headErr == nil && !notExists && dstObj.Size() == obj.Size() {
 			dcSkipped++
 			continue
 		}

@@ -1223,3 +1223,254 @@ func TestTransformMetadata(t *testing.T) {
 		t.Fatalf("expected only last-modify-time=%q, got %v", expectedTime, meta)
 	}
 }
+
+// nolint:errcheck
+func TestSyncFlatten(t *testing.T) {
+	defer func() {
+		_ = os.RemoveAll("/tmp/flatten_a")
+		_ = os.RemoveAll("/tmp/flatten_b")
+		_ = os.RemoveAll("/tmp/flatten_c")
+		_ = os.RemoveAll("/tmp/flatten_d")
+	}()
+	os.Args = []string{} // include/exclude rules are parsed from os.Args; clear leftovers from other tests
+	mkConfig := func() *Config {
+		return &Config{Threads: 5, ListThreads: 1, Limit: -1, Quiet: true, MaxSize: math.MaxInt64, Flatten: true}
+	}
+	readDst := func(store object.ObjectStorage, key string) string {
+		r, err := store.Get(ctx, key, 0, -1)
+		if err != nil {
+			t.Fatalf("get %s: %v", key, err)
+		}
+		data, _ := io.ReadAll(r)
+		r.Close()
+		return string(data)
+	}
+
+	// unique basenames: everything lands at the destination root, mtime preserved
+	a, _ := object.CreateStorage("file", "/tmp/flatten_a/", "", "", "")
+	a.Put(ctx, "100/100022093000/1000220930000001A.dat", bytes.NewReader([]byte("aaa")))
+	a.Put(ctx, "100/other.dat", bytes.NewReader([]byte("bbb")))
+	a.Put(ctx, "200/sub/third.dat", bytes.NewReader([]byte("ccc")))
+	t0 := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	srcFiles := []string{
+		"/tmp/flatten_a/100/100022093000/1000220930000001A.dat",
+		"/tmp/flatten_a/100/other.dat",
+		"/tmp/flatten_a/200/sub/third.dat",
+	}
+	for _, p := range srcFiles {
+		if err := os.Chtimes(p, t0, t0); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+	}
+	b, _ := object.CreateStorage("file", "/tmp/flatten_b/", "", "", "")
+	if err := Sync(a, b, mkConfig()); err != nil {
+		t.Fatalf("sync: %s", err)
+	}
+	for key, want := range map[string]string{
+		"1000220930000001A.dat": "aaa",
+		"other.dat":             "bbb",
+		"third.dat":             "ccc",
+	} {
+		if got := readDst(b, key); got != want {
+			t.Fatalf("expect %s = %q, got %q", key, want, got)
+		}
+		o, err := b.Head(ctx, key)
+		if err != nil {
+			t.Fatalf("head %s: %v", key, err)
+		}
+		if o.Mtime().Unix() != t0.Unix() {
+			t.Fatalf("expect mtime %d preserved on %s, got %d", t0.Unix(), key, o.Mtime().Unix())
+		}
+	}
+	// no nested keys on destination
+	objs, _ := ListAll(b, "", "", "", true)
+	for o := range objs {
+		if strings.Contains(strings.TrimSuffix(o.Key(), "/"), "/") {
+			t.Fatalf("expect flat destination, found %q", o.Key())
+		}
+	}
+
+	// re-run with nothing changed: same size -> skipped, destination untouched
+	// (overwrite the destination copy with same-size content as a probe)
+	if err := os.WriteFile("/tmp/flatten_b/other.dat", []byte("ZZZ"), 0644); err != nil {
+		t.Fatalf("probe write: %v", err)
+	}
+	if err := Sync(a, b, mkConfig()); err != nil {
+		t.Fatalf("re-sync: %s", err)
+	}
+	if got := readDst(b, "other.dat"); got != "ZZZ" {
+		t.Fatalf("expect unchanged-size object skipped on re-run, got %q", got)
+	}
+
+	// default mode ignores same-size source modifications (size-based decision)
+	if err := os.WriteFile("/tmp/flatten_a/200/sub/third.dat", []byte("CCC"), 0644); err != nil {
+		t.Fatalf("modify src: %v", err)
+	}
+	if err := Sync(a, b, mkConfig()); err != nil {
+		t.Fatalf("sync: %s", err)
+	}
+	if got := readDst(b, "third.dat"); got != "ccc" {
+		t.Fatalf("expect same-size src change ignored without -u, got %q", got)
+	}
+
+	// -u re-syncs when the source mtime is newer than the destination
+	cfgU := mkConfig()
+	cfgU.Update = true
+	if err := Sync(a, b, cfgU); err != nil {
+		t.Fatalf("sync -u: %s", err)
+	}
+	if got := readDst(b, "third.dat"); got != "CCC" {
+		t.Fatalf("expect -u to re-sync newer source, got %q", got)
+	}
+	// but -u skips a destination that is newer than the source
+	if err := os.WriteFile("/tmp/flatten_b/third.dat", []byte("DST"), 0644); err != nil {
+		t.Fatalf("probe write: %v", err)
+	}
+	if err := Sync(a, b, cfgU); err != nil {
+		t.Fatalf("sync -u again: %s", err)
+	}
+	if got := readDst(b, "third.dat"); got != "DST" {
+		t.Fatalf("expect -u to keep newer destination, got %q", got)
+	}
+
+	// --ignore-existing never re-copies, even when the source size changed
+	if err := os.WriteFile("/tmp/flatten_a/100/other.dat", []byte("bbbbbbbb"), 0644); err != nil {
+		t.Fatalf("modify src: %v", err)
+	}
+	cfgIgnore := mkConfig()
+	cfgIgnore.IgnoreExisting = true
+	if err := Sync(a, b, cfgIgnore); err != nil {
+		t.Fatalf("sync --ignore-existing: %s", err)
+	}
+	if got := readDst(b, "other.dat"); got != "ZZZ" {
+		t.Fatalf("expect --ignore-existing to skip existing object, got %q", got)
+	}
+
+	// conflicting basenames: reported as failure, first copy not overwritten
+	c, _ := object.CreateStorage("file", "/tmp/flatten_c/", "", "", "")
+	c.Put(ctx, "200/dup.dat", bytes.NewReader([]byte("from200")))
+	c.Put(ctx, "300/dup.dat", bytes.NewReader([]byte("from300")))
+	d, _ := object.CreateStorage("file", "/tmp/flatten_d/", "", "", "")
+	if err := Sync(c, d, mkConfig()); err == nil {
+		t.Fatal("expect sync error for conflicting basenames")
+	}
+	data := readDst(d, "dup.dat")
+	if data != "from200" && data != "from300" {
+		t.Fatalf("unexpected dup.dat content %q", data)
+	}
+}
+
+// TestFlattenOnlyListFailure: when source listing fails mid-way (listAll's nil
+// sentinel), flattenOnly must report an error instead of a silent partial success.
+func TestFlattenOnlyListFailure(t *testing.T) {
+	os.Args = []string{} // include/exclude rules are parsed from os.Args; clear leftovers from other tests
+	src := newMetaMemStore("src")
+	src.put(t, "a/one.dat", "aaa", "text/plain", nil)
+	src.put(t, "a/two.dat", "bbb", "text/plain", nil)
+	dst := newMetaMemStore("dst")
+	failing := &failingListStore{metaMemStore: src}
+	cfg := &Config{Threads: 2, MaxSize: math.MaxInt64, Limit: -1}
+	if err := flattenOnly(failing, dst, cfg); err == nil {
+		t.Fatal("expect error when source listing fails mid-way")
+	} else if !strings.Contains(err.Error(), "listing source failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// first-page objects were still copied before the failure
+	for key, want := range map[string]string{"one.dat": "aaa", "two.dat": "bbb"} {
+		r, err := dst.Get(ctx, key, 0, -1)
+		if err != nil {
+			t.Fatalf("get %s after partial run: %v", key, err)
+		}
+		got, _ := io.ReadAll(r)
+		r.Close()
+		if string(got) != want {
+			t.Fatalf("expect %s = %q after partial run, got %q", key, want, got)
+		}
+	}
+}
+
+// TestFlattenHeadThrottleDoesNotOverwrite: a transient 429 on the destination
+// Head must neither bypass --ignore-existing nor overwrite the existing object.
+func TestFlattenHeadThrottleDoesNotOverwrite(t *testing.T) {
+	os.Args = []string{} // include/exclude rules are parsed from os.Args; clear leftovers from other tests
+	src := newMetaMemStore("src")
+	src.put(t, "200/dup.dat", "new", "text/plain", nil)
+	dst := newMetaMemStore("dst")
+	dst.put(t, "dup.dat", "existing", "text/plain", nil)
+	dstFlaky := newFlakyHeadStore(dst)
+	dstFlaky.failures["dup.dat"] = 1
+
+	cfg := &Config{Threads: 2, MaxSize: math.MaxInt64, Limit: -1, IgnoreExisting: true}
+	if err := flattenOnly(src, dstFlaky, cfg); err != nil {
+		t.Fatalf("flattenOnly: %v", err)
+	}
+	if got := getData(t, dst, "dup.dat"); got != "existing" {
+		t.Fatalf("expect existing object untouched after 429+retry, got %q", got)
+	}
+}
+
+// TestFlattenHeadPersistentFailureDoesNotOverwrite: when the destination Head
+// keeps failing, the object must be reported failed instead of being treated
+// as not-existing and overwriting the destination copy. (~5s: try(3) backoff)
+func TestFlattenHeadPersistentFailureDoesNotOverwrite(t *testing.T) {
+	os.Args = []string{} // include/exclude rules are parsed from os.Args; clear leftovers from other tests
+	src := newMetaMemStore("src")
+	src.put(t, "200/dup.dat", "new", "text/plain", nil)
+	dst := newMetaMemStore("dst")
+	dst.put(t, "dup.dat", "existing", "text/plain", nil)
+	dstFlaky := newFlakyHeadStore(dst)
+	dstFlaky.failures["dup.dat"] = 1 << 30 // always fail
+
+	cfg := &Config{Threads: 2, MaxSize: math.MaxInt64, Limit: -1, IgnoreExisting: true}
+	if err := flattenOnly(src, dstFlaky, cfg); err == nil {
+		t.Fatal("expect error when destination Head keeps failing")
+	}
+	if got := getData(t, dst, "dup.dat"); got != "existing" {
+		t.Fatalf("expect existing object NOT overwritten, got %q", got)
+	}
+}
+
+// TestFlattenOnlyLimit: --limit caps the number of copied objects.
+func TestFlattenOnlyLimit(t *testing.T) {
+	os.Args = []string{} // include/exclude rules are parsed from os.Args; clear leftovers from other tests
+	src := newMetaMemStore("src")
+	src.put(t, "d1/a.dat", "aaa", "text/plain", nil)
+	src.put(t, "d2/b.dat", "bbb", "text/plain", nil)
+	src.put(t, "d3/c.dat", "ccc", "text/plain", nil)
+	dst := newMetaMemStore("dst")
+	cfg := &Config{Threads: 1, MaxSize: math.MaxInt64, Limit: 2}
+	if err := flattenOnly(src, dst, cfg); err != nil {
+		t.Fatalf("flattenOnly: %v", err)
+	}
+	copied := 0
+	for _, k := range []string{"a.dat", "b.dat", "c.dat"} {
+		if _, err := dst.Head(ctx, k); err == nil {
+			copied++
+		}
+	}
+	if copied != 2 {
+		t.Fatalf("expect exactly 2 objects copied with --limit=2, got %d", copied)
+	}
+}
+
+// TestFlattenOnlyMaxFailure: --max-failure aborts the run after N failures
+// instead of grinding through the whole source.
+func TestFlattenOnlyMaxFailure(t *testing.T) {
+	os.Args = []string{} // include/exclude rules are parsed from os.Args; clear leftovers from other tests
+	src := newMetaMemStore("src")
+	src.put(t, "d1/a.dat", "aaa", "text/plain", nil)
+	src.put(t, "d2/b.dat", "bbb", "text/plain", nil)
+	src.put(t, "d3/c.dat", "ccc", "text/plain", nil)
+	dst := newMetaMemStore("dst")
+	cfg := &Config{Threads: 1, MaxSize: math.MaxInt64, Limit: -1, MaxFailure: 1}
+	err := flattenOnly(src, &errPutStore{metaMemStore: dst}, cfg)
+	if err == nil || !strings.Contains(err.Error(), "max-failure") {
+		t.Fatalf("expect max-failure abort error, got %v", err)
+	}
+	// nothing may have been written
+	for _, k := range []string{"a.dat", "b.dat", "c.dat"} {
+		if _, err := dst.Head(ctx, k); err == nil {
+			t.Fatalf("expect no object written after abort, found %s", k)
+		}
+	}
+}

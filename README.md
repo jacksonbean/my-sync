@@ -202,8 +202,9 @@ flowchart TD
 | CSV | `--output` 指定的本地文件 | 每对象一行 | 单次运行 | scan 结果导出/审计 |
 
 三种运行模式对应三组独立数据库：`sync_jobs` + `juicefs_sync`、`scan_jobs` + `scan_sync`、
-`single_scan_jobs` + `single_scan`。明细表默认只记录 `copied` / `failed` 两种状态
-（`--db-record-status` 可调整，该参数只作用于正常同步；scan 模式始终记录全部状态）。
+`single_scan_jobs` + `single_scan`（`--fix-meta` / `--flatten` 加 `--db` 时复用正常同步那组）。
+明细表默认只记录 `copied` / `failed` 两种状态（`--db-record-status` 可调整，该参数
+只作用于正常同步；scan / scan-single / fix-meta / flatten 模式始终全量落库，不受过滤）。
 
 ### 运行模式
 
@@ -212,7 +213,8 @@ flowchart TD
 | 正常同步（默认） | 复制/删除/校验/权限 | 是 |
 | `--scan` | src/dst 双 List 归并对比（零 Head 调用），输出 matches/differs/missing/extra | 只 List |
 | `--scan-single` | 只 List 源桶，记录 key/size/storage_class | 否 |
-| `--fix-meta` | 同 size 对象修复 Content-Type/metadata（`Get` + `PutWithMeta`），不复制数据 | 是 |
+| `--fix-meta` | 同 size 对象修复 Content-Type/metadata（`Get` + `PutWithMeta` 重新上传数据） | 是 |
+| `--flatten` | 按文件名平铺到目标根目录（Head 驱动判重 + 复制） | 是 |
 
 ## 常用场景
 
@@ -270,18 +272,59 @@ flowchart TD
 
    ```bash
    juicefs sync --fix-meta s3://src/ s3://dst/
+
+   # 加 --db 记录每个对象的处理结果（不受 --db-record-status 白名单限制，全部落库）
+   juicefs sync --fix-meta --db mysql://user:pass@host:3306/juicefs_sync s3://src/ s3://dst/
    ```
 
-   只处理同 size 对象，不依赖 S3 self-copy（避免 COPY 假成功），不复制数据。
+   只处理同 size 对象；不使用 S3 self-copy（避免 COPY 假成功），而是从源端
+   重新读取数据并带元数据上传（数据本身会重新传输）。ContentType 相同的对象
+   跳过（不比对用户元数据）；配合 `--dry` 可预览将修复的对象（不会写目标端）。
+   多线程并发处理（`--threads`），每 1000 个对象输出一次进度。
+   源端 / 目标端 Head 的瞬时限流/超时会自动重试（最多 3 次，404 不重试）。
+   重试耗尽、源端对象没有 Content-Type（如 `file://` 源）、或对象在列举后被删除，
+   这些情况都记 `failed` 且不写目标端，不会用空元数据覆盖目标对象。
+   支持 `--include` / `--exclude` / `--min-size` 等过滤规则与 `--limit` /
+   `--max-failure`；不支持 `--enable-checkpoint` / `--files-from`（互斥报错）。
 
-5. **多节点分布式同步**
+   加 `--db` 时明细表按对象记录四种结果：`meta_fixed`（已修复）、
+   `matches`（ContentType 相同跳过）、`differs`（size 不同跳过）、
+   `missing`（目标端不存在，不影响退出码）；Get/Put/Head 失败记 `failed`
+   并带错误信息，有 `failed` 时命令返回非 0、任务记为失败。
+
+5. **扁平化迁移（去掉目录层级）**
+
+   ```bash
+   # NAS/本地目录 → COS，所有文件按文件名平铺到桶根目录
+   juicefs sync --flatten --ignore-existing -p 50 \
+     --db mysql://user:pass@host:3306/juicefs_sync \
+     file:///mnt/nas/FSD_D19_02/ cos://yourbucket/
+   ```
+
+   如 `100/100022093000/1000220930000001A.dat` → `cos://yourbucket/1000220930000001A.dat`。
+
+   flatten 是独立的 Head 驱动模式（逐对象 Head 目标端判重，不走列表归并）：
+   默认按 size 判重（同 size 跳过）；`-u` 按 mtime（源更新则重传，目标更新则跳过）；
+   `--ignore-existing` 已存在即跳过；`--force-update` 强制重传；`--dry` 可预览。
+   复制后保留源 mtime。不同目录下的同名文件报冲突记 `failed`（不覆盖已有对象）。
+   目标端 Head 的瞬时限流/超时自动重试（最多 3 次，404 不重试）；重试耗尽记
+   `failed` 且不覆盖已有对象（不会把 Head 失败误当成"目标不存在"）。
+   `--bwlimit` / `--traffic-control-url` 照常生效；`--limit` / `--max-failure`
+   照常生效；多线程并发处理（`--threads`），每 1000 个对象输出一次进度。
+   加 `--db` 时明细表 `source_key` 为源端完整路径、`target_key` 为扁平后的 key，
+   有 `failed` 时命令返回非 0、任务记为失败。
+   不能与 `--delete-dst` / `--delete-src` / `--check-all` / `--check-new` / `--scan` /
+   `--scan-single` / `--double-check` / `--fix-meta` / `--dirs` / `--worker` /
+   `--start` / `--end` / `--checkpoint-file` / `--enable-checkpoint` / `--files-from` 组合。
+
+6. **多节点分布式同步**
 
    ```bash
    # 管理节点
    juicefs sync --worker host1,host2 s3://src/ s3://dst/
    ```
 
-6. **加密迁移**
+7. **加密迁移**
 
    ```bash
    juicefs sync --encrypt-rsa-key my.pem s3://src/ s3://dst/        # 目标端加密
@@ -327,7 +370,7 @@ flowchart TD
 | `--check-new` | false | 校验新复制文件的完整性 |
 | `--check-change` | false | 校验源文件同步期间是否变化 |
 | `--max-failure` | -1 | 失败 N 次后中止（-1 不限） |
-| `--dry` | false | 试运行，不复制 |
+| `--dry` | false | 试运行，不实际写入（正常同步不复制；fix-meta 不修复；flatten 不复制） |
 | `--enable-checkpoint` | false | 启用断点续传 |
 | `--checkpoint-force-reset` | false | 从头开始并覆盖已有断点 |
 | `--checkpoint-interval` | 10s | 断点保存间隔（每隔 N 秒把当前进度快照保存一次） |
@@ -339,12 +382,13 @@ flowchart TD
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--db` | — | MySQL 连接串，记录同步结果；启用 gate 时 DSN 需带 database |
-| `--db-record-status` | copied,failed | 明细表只记录指定状态（只作用于正常同步） |
+| `--db-record-status` | copied,failed | 明细表只记录指定状态（只作用于正常同步；scan/fix-meta/flatten 始终全量落库） |
 | `--gate-table` | 自动生成 | 两层 gate 记录表名；多 worker / 多次增量共享时显式指定 |
 | `--scan` | false | 对比模式（双 List 归并，零 Head 调用） |
 | `--scan-single` | false | 单桶扫描模式（只 List 源桶） |
 | `--double-check` | false | 同步结束后二次查漏 |
-| `--fix-meta` | false | 修复同 size 对象的 Content-Type/metadata，不复制数据 |
+| `--fix-meta` | false | 修复同 size 对象的 Content-Type/metadata（从源端重新上传写入元数据）；支持过滤规则、`--limit`/`--max-failure` 与 `--db` 全量记录（meta_fixed/matches/differs/missing/failed） |
+| `--flatten` | false | 按文件名平铺到目标根目录（独立 Head 驱动模式）；同名冲突 / Head 失败记 failed 不覆盖；支持 `--bwlimit`、`--limit`/`--max-failure`；与删除/校验/scan/fix-meta/worker/断点/范围类参数互斥 |
 | `--output` | — | scan 结果导出 CSV（配合 `--scan` / `--scan-single`） |
 | `--full-key` | false | `--scan-single` 结果记录完整 key（含 URL 前缀），默认记录相对前缀的 key |
 
@@ -382,6 +426,11 @@ flowchart TD
 | `--scan` | `scan_jobs.sync_jobs` | `scan_sync.objects_<job_id>` |
 | `--scan-single` | `single_scan_jobs.sync_jobs` | `single_scan.scan_<job_id>` |
 
+`--fix-meta` / `--flatten` 加 `--db` 时使用**正常同步**的 job 表与明细表：
+fix-meta 的 `missing` 计入 job 汇总的 `deleted_objects`（与 `--scan` 一致，不影响
+任务状态），Get/Put/Head 失败计入 `failed_objects` 并把任务记为 `failed`；
+flatten 的复制/跳过/失败分别计入 `copied_objects` / `skipped_objects` / `failed_objects`。
+
 - job ID 形如 `<dst_bucket>_<微秒级时间戳>`，超长 bucket/path 会做哈希截断，
   避免同分钟冲突或 MySQL 表名超长（64 字符限制）。
 - `StartJob` 失败会**直接返回错误**，不会继续跑然后静默丢明细。
@@ -392,8 +441,9 @@ flowchart TD
 - 明细表默认只写入 `copied` 和 `failed` 两种状态，`skipped` 不写入，可显著降低
   `--ignore-existing` 场景下的 MySQL 压力；`--db-record-status` 可调整
   （如 `--db-record-status=copied,skipped,failed,deleted` 恢复旧行为）。
-  该参数只作用于正常同步路径；scan/scan-single 模式始终记录全部扫描状态
-  （missing/differs/matches/extra），不受过滤。
+  该参数只作用于正常同步路径；scan/scan-single、fix-meta、flatten 模式始终全量落库
+  （scan 的 missing/differs/matches/extra、fix-meta 的 meta_fixed/matches/differs/missing、
+  flatten 的 copied/skipped），不受过滤。
 - gate 表与 job 表的区别：gate 表跨运行复用（UPSERT 每 key 一行），job 明细表每次运行新建。
 - gate 表不自动清理；对象明细写入走 `AsyncDbService`（非阻塞 channel + 批量事务 INSERT，
   每 2000 条一批、500 条一个 Exec，flush 失败保留 batch 重试、3 次失败丢弃并告警）。
