@@ -65,20 +65,45 @@ func TestFirstGate(t *testing.T) {
 		}
 	}
 
-	// 4. status=success, mtime 未变 → GateSkip
-	rec := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now}
+	// 4. status=success, mtime 未变且 size 未变 → GateSkip
+	// SourceSize 必须一起给出：它是"上次成功同步时的源端大小"，第一层现在要用它
+	// 参与判定（mtime 未变但 size 变了 = 源端被保留 mtime 的方式覆盖过）。
+	rec := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now, SourceSize: 100}
 	if r := firstGate(obj, rec, false); r != sync_db.GateSkip {
 		t.Errorf("mtime unchanged: expected Skip, got %v", r)
 	}
 	// mtime 相等也跳过
-	rec2 := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now}
+	rec2 := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now, SourceSize: 100}
 	if r := firstGate(obj, rec2, false); r != sync_db.GateSkip {
 		t.Errorf("mtime equal: expected Skip, got %v", r)
 	}
 
-	// 5. status=success, mtime 变了 → GateNeedSecondGate
+	// 4b. status=success, mtime 未变但 size 变了 → GateSrcUpdated（不复制，只记录）
+	recSizeChanged := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now, SourceSize: 200}
+	if r := firstGate(obj, recSizeChanged, false); r != sync_db.GateSrcUpdated {
+		t.Errorf("size changed, mtime same: expected SrcUpdated, got %v", r)
+	}
+	// 4c. src_updated 状态本身必须继续走 mtime+size 比对，不能被当成 "!= success"
+	//     无脑放行第二层——否则快速路径对这些对象永久失效，且语义会被改写成 skipped。
+	recSrcUpdated := &sync_db.SyncRecordV2{
+		Status: sync_db.GateStatusSrcUpdated, SourceMtime: now, SourceSize: 200,
+	}
+	if r := firstGate(obj, recSrcUpdated, false); r != sync_db.GateSrcUpdated {
+		t.Errorf("src_updated status, still divergent: expected SrcUpdated, got %v", r)
+	}
+	// 4d. src_updated 状态 + size 已经变回去 → 正常跳过（源端回到上次同步的大小）
+	objBack := &mockObject{key: "a/b/c", size: 200, mtime: now}
+	if r := firstGate(objBack, recSrcUpdated, false); r != sync_db.GateSkip {
+		t.Errorf("src_updated status, size matches record: expected Skip, got %v", r)
+	}
+	// 4e. src_updated 状态 + mtime 变了 → 放行第二层（源端又被正常改写了）
 	objNewer := &mockObject{key: "a/b/c", size: 100, mtime: now.Add(time.Hour)}
-	recOld := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now}
+	if r := firstGate(objNewer, recSrcUpdated, false); r != sync_db.GateNeedSecondGate {
+		t.Errorf("src_updated status, mtime newer: expected NeedSecondGate, got %v", r)
+	}
+
+	// 5. status=success, mtime 变了 → GateNeedSecondGate
+	recOld := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now, SourceSize: 100}
 	if r := firstGate(objNewer, recOld, false); r != sync_db.GateNeedSecondGate {
 		t.Errorf("mtime newer: expected NeedSecondGate, got %v", r)
 	}

@@ -18,6 +18,7 @@
 - [MySQL 数据表详解](#mysql-数据表详解)
 - [gate 权限语义与验证](#gate-权限语义与验证)
 - [第二层 gate 跳过的源目分叉告警与验证](#第二层-gate-跳过的源目分叉告警与验证)
+- [源端保留 mtime 覆盖的检测（src_updated）与验证](#源端保留-mtime-覆盖的检测src_updated与验证)
 - [checkpoint、信号与失败控制](#checkpoint信号与失败控制)
 - [使用建议](#使用建议)
 - [与上游 JuiceFS 的差异](#与上游-juicefs-的差异)
@@ -122,8 +123,9 @@ flowchart TD
     G1{"第一层 gate 启用 ?<br/>gateSvc != nil<br/>且非 --force-update<br/>且非 --ignore-existing"}
     G1 -- "否" --> CMP
     G1 -- "是" --> G1B{"firstGate<br/>status=success 且 src.mtime 未变 ?"}
-    G1B -- "是 且 dst 仍存在" --> SKIP1["skipIt<br/>消费 dst 游标，零 dst Head 调用"]
-    G1B -- "是 但 dst 已不存在" --> DM["记 dst_missing<br/>（绕过 --db-record-status 白名单）<br/>不自动补复制<br/>收尾告警 + 建议 --force-update"]
+    G1B -- "是 且 src.size 也未变 且 dst 仍存在" --> SKIP1["skipIt<br/>消费 dst 游标，零 dst Head 调用"]
+    G1B -- "是 且 src.size 也未变 但 dst 已不存在" --> DM["记 dst_missing<br/>（绕过 --db-record-status 白名单）<br/>不自动补复制<br/>收尾告警 + 建议 --force-update"]
+    G1B -- "是 但 src.size 变了" --> SU["GateSrcUpdated：记 src_updated<br/>（gate 表 + 明细表，绕过白名单）<br/>不复制（dst 可能已被应用改写）<br/>收尾告警 + 退出码非 0"]
     G1B -- "否 / 无记录 / failed / skipped / mtime 变新" --> CMP
 
     CMP{"dst 同 key 存在 ?"}
@@ -179,6 +181,7 @@ flowchart TD
     SKIP1 --> FIN
     SKIP2 --> FIN
     DM --> FIN
+    SU --> FIN
     EXA --> FIN
     EXB --> FIN
     CONT --> FIN
@@ -189,7 +192,7 @@ flowchart TD
     PF -. "出错" .-> ABORT
     ABORT["abortSync<br/>走完整收尾（job=failed、lost 落库）<br/>保留 checkpoint 供下次续跑<br/>刻意不 close(tasks)：listing goroutine 可能仍在发送"] --> FIN
 
-    FIN["收尾 syncExitFunc()"] --> E1["打印 Found: total / excluded / skipped / copied / extra<br/>checked / deleted / failed / dst-missing / lost"]
+    FIN["收尾 syncExitFunc()"] --> E1["打印 Found: total / excluded / skipped / copied / extra<br/>checked / deleted / failed / dst-missing / src-updated / lost"]
     E1 --> E2{"lost > 0 ?"}
     E2 -- "是" --> E3["告警列出 lost key（上限 100）<br/>lost 始终落库（不受白名单限制）"]
     E2 -- "否" --> E4
@@ -199,8 +202,14 @@ flowchart TD
     E5 --> E6{"分叉跳过 > 0 ?"}
     E6 -- "是" --> E7["告警全量数量 + 前 20 个样本（key, src/dst size）"]
     E6 -- "否" --> E8
-    E7 --> E8["flush gate buffer → Gate records: N saved, M dropped<br/>关闭 AsyncDbService → EndJob(completed/failed)<br/>执行 delayDel（目录延迟删除）<br/>成功则删除 checkpoint"]
-    E8 --> DONE["退出"]
+    E7 --> E8{"src_updated > 0 ?"}
+    E8 -- "是" --> E9["WARNING 全量数量 + 前 20 样本（key, src size then -> now）<br/>提示查 gate 表 status='src_updated'<br/>确认目标端是旧副本后用 --files-from + --force-update 补"]
+    E8 -- "否" --> E10
+    E9 --> E10{"第一层快速跳过 > 0 ?"}
+    E10 -- "是" --> E11["INFO：N 个对象走快速路径<br/>内容一致性本次未验证<br/>（mtime+size 双一致查不出同长度原地改写）<br/>需要内容校验用 --check-all"]
+    E10 -- "否" --> E12
+    E11 --> E12["flush gate buffer → Gate records: N saved, M dropped<br/>关闭 AsyncDbService → EndJob(completed/failed)<br/>执行 delayDel（目录延迟删除）<br/>成功则删除 checkpoint"]
+    E12 --> DONE["退出<br/>failed / lost / dst_missing / src_updated 任一 > 0 → job=failed 且退出码非 0"]
 
     N -. "--worker 列表" .-> MGR["startManager 分发任务 + launchWorker 子进程"]
     N -. "--manager addr" .-> WRK["worker 进程：从 manager 取任务"]
@@ -283,15 +292,24 @@ flowchart TD
 | DB 记录状态 | 决策 |
 |------------|------|
 | 记录缺失 | 进入第二层 |
-| `status != success`（上次失败/中断/被跳过） | 进入第二层 |
-| `status == success` 且源 mtime 未变（按秒精度比较） | `GateSkip`，**零目标端 API 调用**（用已对齐的 dst 列表判断目标端是否还在） |
+| `status != success` 且 `!= src_updated`（上次失败/中断/被跳过） | 进入第二层 |
+| `status == success` 且源 mtime 未变（按秒精度比较）**且源 size 未变** | `GateSkip`，**零目标端 API 调用**（用已对齐的 dst 列表判断目标端是否还在） |
 | ↳ 上一行命中、且目标端对象**仍在** | 正常跳过（消费 dst 游标） |
 | ↳ 上一行命中、但目标端对象**已不存在** | 记 `dst_missing`（绕过 `--db-record-status` 白名单）+ 收尾告警，**不自动补复制**；job 记 `failed`、**退出码非 0** |
 | `status == success` 但源 mtime 变新 | 进入第二层 |
+| **源 mtime 未变但源 size 变了** | `GateSrcUpdated`：记 `src_updated`（gate 表 + 明细表）+ 收尾告警，**不复制**；job 记 `failed`、**退出码非 0** |
+
+> `size` 来自同一个 listing，**不增加任何 API 调用**。`src_updated` 覆盖的是「源端内容被保留
+> mtime 的方式覆盖过」（`cp -p` / `rsync -t` / `touch -r` / tar 解压 / 原地改写）——以前这条路径
+> 直接 `GateSkip`，源目不一致完全静默。详见
+> [源端保留 mtime 覆盖的检测（src_updated）与验证](#源端保留-mtime-覆盖的检测src_updated与验证)。
 
 `dst_missing` 的理由：目标端的删除可能是业务上主动的，复制回来等于复活已删除的数据；
 所以只把它记录下来让用户查明细表（`status='dst_missing'`）后自行决定是否用 `--force-update` 补回。
 判定用的是 listing 阶段已经对齐好的 dst key，**不会额外产生 Head 调用**。
+
+`src_updated` 同理**不自动覆盖**：目标端可能已被应用改写，自动覆盖一旦判错就是静默毁数据；
+只报不改，由用户/应用用 `--files-from` + `--force-update` 决定是否补。
 
 **但「不自动补复制」不等于「这次运行算成功」**：出现 `dst_missing` 时 job 记 `failed`、
 进程**退出码非 0**，并保留 checkpoint。理由是这些对象确实没有同步到位，
@@ -344,7 +362,10 @@ flowchart TD
 `Two-layer gate was active but wrote no records while N object(s) were copied …`；
 出现 `dst_missing` 时打印汇总告警并提示查明细表 / 用 `--force-update` 补回；
 出现「第二层跳过且目标端大小与源不一致（源目内容已分叉）」时打印**分叉汇总告警**，
-见 [第二层 gate 跳过的源目分叉告警与验证](#第二层-gate-跳过的源目分叉告警与验证)。
+见 [第二层 gate 跳过的源目分叉告警与验证](#第二层-gate-跳过的源目分叉告警与验证)；
+出现 `src_updated`（源端 mtime 未变但 size 变了）时打印汇总告警 + 前 20 样本，并让**退出码非 0**，
+见 [源端保留 mtime 覆盖的检测（src_updated）与验证](#源端保留-mtime-覆盖的检测src_updated与验证)；
+第一层快速路径跳过数 > 0 时打印一行 INFO，说明这批对象的内容一致性本次未验证。
 初始化阶段还会做一次**写权限探测**（事务里写一行哨兵再回滚），账号没有 INSERT/UPDATE 权限时
 启动期就报错，而不是等到收尾才发现记录全丢。
 
@@ -361,6 +382,8 @@ flowchart TD
 `single_scan_jobs` + `single_scan`（`--flatten` 加 `--db` 时复用正常同步那组）。
 明细表默认只记录 `copied` / `failed` 两种状态（`--db-record-status` 可调整，该参数
 只作用于正常同步；scan / scan-single / flatten 模式始终全量落库，不受过滤）。
+**例外**：`dst_missing` 与 `src_updated` 始终绕过白名单落库——这两个状态默认不在白名单里，
+而它们恰恰是用户最需要能查出来的（一个意味着目标端被删了没补，一个意味着源端变了没同步）。
 
 ### 运行模式
 
@@ -579,6 +602,12 @@ flatten 的复制/跳过/失败分别计入 `copied_objects` / `skipped_objects`
   （如 `--db-record-status=copied,skipped,failed,deleted` 恢复旧行为）。
   该参数只作用于正常同步路径；scan/scan-single、flatten 模式始终全量落库
   （scan 的 missing/differs/matches/extra、flatten 的 copied/skipped），不受过滤。
+  **例外**：`dst_missing` 与 `src_updated` 始终绕过白名单落库。
+- gate 表 `status` 列取值：`success`（上次同步成功）、`failed`（带 `error_msg`）、
+  `skipped`（被第二层保护跳过，`diff=1` 表示源目大小已分叉）、
+  `src_updated`（源端 mtime 未变但 size 变了，未复制）。`firstGate` 只把
+  `success` / `src_updated` 当作「有有效基线」继续走 mtime+size 比对，
+  其余状态一律放行第二层。
 - gate 表与 job 表的区别：gate 表跨运行复用（UPSERT 每 key 一行），job 明细表每次运行新建。
 - gate 表不自动清理；对象明细写入走 `AsyncDbService`（非阻塞 channel + 批量事务 INSERT，
   每 2000 条一批、500 条一个 Exec，flush 失败保留 batch 重试、3 次失败丢弃并告警）。
@@ -1048,6 +1077,193 @@ mc stat dst/d10-dst/d2.txt
   目标端未被覆盖、gate 表 `status=skipped` 且 `diff=true`；
 - `TestSecondGateSkipWithoutSizeDiffIsNotCounted` —— 大小一致不误报；
 - `TestRecordGateDiffSkipSampleCap` —— 计数不被样本上限截断、样本封顶 20。
+
+## 源端保留 mtime 覆盖的检测（src_updated）与验证
+
+### 语义
+
+第一层 gate 以前**只比 mtime**：源端 mtime 没有比 gate 记录更新就直接 `GateSkip`——连目标端 Head 都不发。
+源端内容被**保留 mtime 的方式**覆盖过时（`cp -p` / `rsync -t` / `touch -r` / tar 解压 / 原地改写），
+这条路径会**静默漏同步**：目标端还是旧副本，运行时一条日志都不打。
+
+现在第一层把 `size` 也纳入判定（`size` 来自同一个 listing，**不增加任何 API 调用**）：
+
+| 源 mtime | 源 size | 判定 | 处置 |
+|---|---|---|---|
+| 变了 | — | `GateNeedSecondGate` | 放行第二层（不变） |
+| 未变 | 未变 | `GateSkip` | 快速跳过（不变） |
+| 未变 | **变了** | `GateSrcUpdated` | **不复制**，记录 + 告警 + 退出码非 0 |
+
+**为什么不自动覆盖**：目标端可能已被应用改写，自动覆盖一旦判错就是静默毁数据。
+只报不改，把决定权交给应用。
+
+### 三类信号对照
+
+| 信号 | 触发条件 | 落库 | 退出码 |
+|---|---|---|---|
+| `src_updated` | 源 mtime 未变但 size 变了（第一层） | gate 表 `status='src_updated'` + 明细表 | **非 0** |
+| `dst_missing` | gate 说同步过，但目标端对象已不存在 | 明细表 `status='dst_missing'` | **非 0** |
+| 分叉（`diff=1`） | 第二层跳过且目标端大小 ≠ 源大小 | gate 表 `status='skipped'` + `diff=1` | 0 |
+
+`src_updated` 与 `dst_missing` 一样**绕过 `--db-record-status` 白名单**（默认只留 `copied,failed`）——
+这两个状态恰恰是用户最需要能查出来的。
+
+### 关键设计：信号持续到问题被解决
+
+`src_updated` 记录**故意保持上次成功同步的 `source_mtime` / `source_size`**，不更新成当前源端状态。
+这条记录表达的是「上次成功同步的是 M0/S0，而源端现在已经是 S1」——只要没人补同步，这个事实就一直成立。
+
+若改写成当前值，下一轮第一层会看到「mtime 未变 + size 也未变」直接 `GateSkip`，
+这批 key 就被**静默遗忘**：用户被告知过一次、没来得及处理，之后再也看不见。
+
+新观测到的源端大小写进 `error_msg`（唯一的自由文本列，不引入 schema 变更）：
+
+```
+source size changed 6 -> 23 bytes while mtime stayed 2026-12-10T08:42:55Z; destination holds the old content and was NOT overwritten
+```
+
+同样地，`src_updated` 状态在 `firstGate` 里**必须**和 `success` 一样继续走 mtime+size 比对，
+不能当成「`!= success` 就放行第二层」——否则第一层快速路径对这些对象永久失效（每轮运行都发一次
+目标端 Head），而且第二层的 `RecordSkip` 会把状态改写成 `skipped`，`src_updated` 的语义就丢了。
+
+### 已知盲区：mtime 与 size 都未变
+
+mtime 和 size 都一致时，**listing 层面没有任何信号能区分内容变没变**（同长度原地改写就查不出来）。
+这一格**不做逐条上报**——第一层跳过的对象就是全部已同步对象，全量列 key 等于没报（信号稀释到 100%）。
+
+收尾固定打印一行 INFO，让用户知道快速路径跳过了多少、内容一致性本次未验证：
+
+```
+<INFO>: 2 object(s) were skipped by the first-layer gate (source mtime and size both unchanged
+since the last successful sync). Their content consistency was NOT verified in this run: an
+in-place rewrite that keeps both mtime and size is invisible at listing level. Use --check-all
+if you need content verification.
+```
+
+**这个盲区只对文件系统族源端成立**。对象存储族（S3 / MinIO / OSS / COS …）覆盖写**必然**刷新
+`LastModified`，没有 API 能设回去，所以「mtime 一致 ⟹ 内容没变」。已核实：实现 `MtimeChanger`
+（可设 mtime）的后端只有 `file` / `cifs` / `nfs` / `gluster` / `hdfs` / `sftp` / `prefix`，
+全是文件系统族；40 个后端里的对象存储族一个都没有。要做内容校验用 `--check-all`。
+
+### 查询与补同步
+
+gate 表是**当前状态**（每 key 一行、跨运行持久），明细表是**本次快照**（每次 job 一张表）。
+查「现在有哪些对象源端已更新」用 gate 表：
+
+```sql
+SELECT `key`, source_size, error_msg, updated_at
+FROM juicefs_gate.sync_records_v2_<md5(src|dst)[:8]>
+WHERE status = 'src_updated';
+```
+
+确认目标端确实是旧副本后，导出清单并补同步（`--files-from` 会经过 gate，加 `--force-update`
+后两层都直接放行）：
+
+```bash
+mysql -N -h 127.0.0.1 -P 3310 -u root \
+  -e "SELECT \`key\` FROM juicefs_gate.sync_records_v2_<md5(src|dst)[:8]> WHERE status='src_updated'" > resync.txt
+juicefs sync --db "mysql://root@127.0.0.1:3310" --files-from resync.txt --force-update SRC DST
+```
+
+补同步成功后 gate 记录回到 `status='success'`，下一轮不再告警、退出码回到 0。
+
+### 验证环境
+
+用 `file://` 源——**MinIO / S3 复现不了这个场景**（覆盖写必然刷新 `LastModified`）。
+MySQL 用自建实例，**不碰用户已有的 3307 / 9000**：
+
+| 角色 | 地址 | 说明 |
+|------|------|------|
+| 源 / 目标 | `file:///tmp/su-demo/src/` → `file:///tmp/su-demo/dst/` | 本地目录 |
+| MySQL | `127.0.0.1:3310` | root；gate 库 `juicefs_gate`，明细库 `juicefs_sync` |
+
+> `--db` DSN 里的库名对 gate 库（恒为 `juicefs_gate`）和明细库（恒为 `juicefs_sync`）都不生效，
+> 库由程序自建。
+
+### 前置准备
+
+```bash
+DEMO=/tmp/su-demo
+mkdir -p "${DEMO}/src" "${DEMO}/dst"
+printf 'alpha\n' > "${DEMO}/src/a.txt"
+printf 'bravo\n' > "${DEMO}/src/b.txt"
+```
+
+### 逐条命令与预期
+
+```bash
+# 1. 建立 gate 基线（a.txt / b.txt 都记 success）
+./juicefs sync --db "mysql://root@127.0.0.1:3310" "file://${DEMO}/src/" "file://${DEMO}/dst/"
+# 预期：exit=0；日志 "Two-layer gate enabled with table: sync_records_v2_xxxxxxxx"、
+#       "copied: 2"、"Gate records: 2 saved, 0 dropped"
+
+# 2. 源端 a.txt 改内容但保留 mtime（size 6 → 23，mtime 不变）
+cp -p "${DEMO}/src/a.txt" "${DEMO}/a.orig"
+printf 'alpha-extended-content\n' > "${DEMO}/src/a.txt"
+touch -r "${DEMO}/a.orig" "${DEMO}/src/a.txt"
+stat -f "a.txt size=%z mtime=%m" "${DEMO}/src/a.txt"
+# 预期：size=23，mtime 与步骤 1 之后一致（没变）
+
+# 3. 再跑一次 —— 应检测到 src_updated，且不覆盖目标端
+./juicefs sync --db "mysql://root@127.0.0.1:3310" "file://${DEMO}/src/" "file://${DEMO}/dst/"
+# 预期：exit=1（退出码非 0）；汇总行带 "src-updated: 1"；
+#       WARNING "1 object(s) changed on the source WITHOUT an mtime change ..."；
+#       WARNING "First 1 of them (key, src size then -> now): [a.txt (src 6 B -> 23 B)]"；
+#       INFO "1 object(s) were skipped by the first-layer gate ..."（b.txt 走快速路径）
+
+# 4. 确认目标端没有被覆盖
+cat "${DEMO}/dst/a.txt"
+# 预期：仍是 "alpha"（6 B），不是 "alpha-extended-content"
+
+# 5. 确认落库（gate 表保持上次成功同步的 size）
+mysql -h 127.0.0.1 -P 3310 -u root \
+  -e "SELECT \`key\`, source_size, diff, status, error_msg FROM juicefs_gate.sync_records_v2_xxxxxxxx"
+# 预期：a.txt → source_size=6（**保持旧值**）、diff=1、status='src_updated'、
+#       error_msg 含 "6 -> 23"；b.txt → source_size=6、status='success'
+
+# 6. 确认明细表绕过白名单（默认只留 copied/failed）
+mysql -h 127.0.0.1 -P 3310 -u root \
+  -e "SELECT source_key, size, status FROM juicefs_sync.objects_<job_id>"
+# 预期：一行 a.txt / size=23 / status='src_updated'
+
+# 7. 确认 job 记 failed
+mysql -h 127.0.0.1 -P 3310 -u root \
+  -e "SELECT id, status FROM sync_jobs.sync_jobs ORDER BY start_time DESC LIMIT 1"
+# 预期：status='failed'
+
+# 8. 导出清单并补同步
+mysql -N -h 127.0.0.1 -P 3310 -u root \
+  -e "SELECT \`key\` FROM juicefs_gate.sync_records_v2_xxxxxxxx WHERE status='src_updated'" > "${DEMO}/resync.txt"
+./juicefs sync --db "mysql://root@127.0.0.1:3310" --files-from "${DEMO}/resync.txt" \
+  --force-update "file://${DEMO}/src/" "file://${DEMO}/dst/"
+# 预期：exit=0；"copied: 1 (23 B)"；目标端 a.txt 变成 "alpha-extended-content"
+
+# 9. 再跑一次 —— 告警应已消除
+./juicefs sync --db "mysql://root@127.0.0.1:3310" "file://${DEMO}/src/" "file://${DEMO}/dst/"
+# 预期：exit=0；无 src-updated；gate 表 a.txt 回到 status='success'、source_size=23
+```
+
+### 跑完核对
+
+- 步骤 3 的 **exit 必须是 1** —— 退出码是 `nohup` / 编排系统唯一可靠的信号。
+- 步骤 4 目标端**必须**保持旧内容：自动覆盖会毁掉应用写进目标端的数据。
+- 步骤 5 的 `source_size` **必须保持 6**（上次成功同步的值）。若被改写成 23，
+  下一轮第一层会判 `GateSkip`，这批 key 就被静默遗忘了。
+- 步骤 8 之后 gate 记录回到 `success`，步骤 9 干净退出——闭环成立。
+
+### 单测
+
+`pkg/sync/gate_src_updated_test.go` 四个用例（`go test ./pkg/sync/ -run SrcUpdated`）：
+
+- `TestGateSrcUpdatedIsRecordedNotCopied` —— 接线测试，真跑 `Sync()`：断言目标端**未**被覆盖、
+  计数 = 1、明细表有 `src_updated`、gate 记录保持旧 `source_size`、
+  且**把这条记录喂回 `firstGate` 仍然判 `GateSrcUpdated`**（信号持续性）；
+- `TestRecordSrcUpdatedKeepsLastSyncedState` —— 字段语义：保持上次同步的 mtime/size；
+- `TestRecordSrcUpdatedNilSafe` —— nil buffer / nil record 不 panic；
+- `TestGateSrcUpdatedSamplesAreCapped` —— 计数不被样本上限截断、样本封顶 20。
+
+`gate_test.go` 的 `TestFirstGate` 另覆盖四条判定分支（size 变了 / `src_updated` 状态持续 /
+size 变回去 / mtime 变了）。
 
 ## checkpoint、信号与失败控制
 

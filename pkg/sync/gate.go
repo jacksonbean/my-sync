@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,8 @@ import (
 
 // firstGate 根据 DB 记录快速判断对象是否需要进入第二层。
 // 返回值：
-//   - GateSkip:          对象已同步成功且源 mtime 未变 → 直接跳过（零目标端 API 调用）
+//   - GateSkip:          对象已同步成功且源 mtime/size 均未变 → 直接跳过（零目标端 API 调用）
+//   - GateSrcUpdated:     源 mtime 未变但 size 变了 → 不复制，只记录并告警
 //   - GateNeedSecondGate: 需要调用目标端 Head 做最终确认
 //   - GateMissing:        语义同 NeedSecondGate，表示 DB 记录缺失
 func firstGate(obj object.Object, record *sync_db.SyncRecordV2, forceUpdate bool) sync_db.GateResult {
@@ -25,25 +27,43 @@ func firstGate(obj object.Object, record *sync_db.SyncRecordV2, forceUpdate bool
 		return sync_db.GateMissing
 	}
 
-	// 状态不是 success（上次失败或中断）→ 必须重新进入第二层
-	if record.Status != "success" {
+	// 状态不是 success（上次失败或中断）→ 必须重新进入第二层。
+	//
+	// src_updated 必须和 success 一样继续走下面的 mtime+size 比对，**不能**当成
+	// "!= success 就放行第二层"：它是"源端变了但我们没复制"的标记，不是"需要重新
+	// Head"的信号。若放行第二层，第一层快速路径对这些对象永久失效（每轮运行都发
+	// 一次目标端 Head），而且第二层的 RecordSkip 会把状态改写成 skipped，
+	// src_updated 的语义就丢了——用户再查 gate 表就找不到这批 key。
+	if record.Status != "success" && record.Status != sync_db.GateStatusSrcUpdated {
 		logger.Debugf("firstGate: %s status=%s, need second gate", obj.Key(), record.Status)
 		return sync_db.GateNeedSecondGate
 	}
 
-	// 源 mtime 未变 → 直接跳过（核心优化点：这里不调用目标端 Head）。
 	// source_mtime 列是 DATETIME（为兼容老 MySQL 去掉毫秒），因此比较时必须
 	// 把对象 mtime 截断到秒，否则亚秒级 mtime（如本地文件系统）永远判为
 	// "变新"，第一层门卫永远无法命中，每次运行都退化为全量第二层 Head。
-	if !obj.Mtime().Truncate(time.Second).After(record.SourceMtime.Truncate(time.Second)) {
-		logger.Debugf("firstGate: %s mtime unchanged (%s), skip", obj.Key(), record.SourceMtime.Format(time.RFC3339))
+	mtimeUnchanged := !obj.Mtime().Truncate(time.Second).After(record.SourceMtime.Truncate(time.Second))
+
+	if !mtimeUnchanged {
+		// mtime 变了 → 放行到第二层，让目标端实时状态做最终裁决
+		logger.Debugf("firstGate: %s mtime changed (db=%s obj=%s), need second gate",
+			obj.Key(), record.SourceMtime.Format(time.RFC3339), obj.Mtime().Format(time.RFC3339))
+		return sync_db.GateNeedSecondGate
+	}
+
+	// mtime 未变：size 来自同一个 listing，**不增加任何 API 调用**，因此可以免费参与判定。
+	if obj.Size() == record.SourceSize {
+		logger.Debugf("firstGate: %s mtime+size unchanged (%s, %d B), skip",
+			obj.Key(), record.SourceMtime.Format(time.RFC3339), obj.Size())
 		return sync_db.GateSkip
 	}
 
-	// mtime 变了 → 放行到第二层，让目标端实时状态做最终裁决
-	logger.Debugf("firstGate: %s mtime changed (db=%s obj=%s), need second gate",
-		obj.Key(), record.SourceMtime.Format(time.RFC3339), obj.Mtime().Format(time.RFC3339))
-	return sync_db.GateNeedSecondGate
+	// mtime 未变但 size 变了 → 源端内容被"保留 mtime"的方式覆盖过
+	// （cp -p / rsync -t / touch -r / tar 解压 / 原地改写）。
+	// 以前这里直接 GateSkip：连目标端 Head 都不发，源目不一致完全静默。
+	logger.Debugf("firstGate: %s size changed without mtime change (db=%d obj=%d), src_updated",
+		obj.Key(), record.SourceSize, obj.Size())
+	return sync_db.GateSrcUpdated
 }
 
 // -------------------- 第二层：目标端实时门卫 --------------------
@@ -377,6 +397,38 @@ func RecordSkip(buf *GateRecordBuffer, obj object.Object, targetSize int64) {
 		Diff:        diff,
 		Status:      "skipped",
 	})
+}
+
+// RecordSrcUpdated 在第一层门卫发现"源端 mtime 未变但 size 变了"时记录。
+//
+// **source_mtime / source_size 故意保持上一次成功同步时的值，不更新成当前源端状态。**
+// 这条记录表达的是"我们上次成功同步的是 M0/S0，而源端现在已经是 S1"——只要没人
+// 补同步，这个事实就一直成立。若改写成当前值，下一轮 firstGate 会看到
+// mtime 未变 + size 也未变 → GateSkip，这批 key 就被静默遗忘：用户被告知过一次、
+// 没来得及处理，之后再也看不见了。保持旧值让告警持续到问题真正被解决为止。
+//
+// 新观测到的源端大小写进 error_msg（唯一的自由文本列，不引入 schema 变更）。
+// targetSize 传 0：第一层不发任何目标端 API 调用，目标端实时大小未知。
+func RecordSrcUpdated(buf *GateRecordBuffer, obj object.Object, rec *sync_db.SyncRecordV2) {
+	if buf == nil || rec == nil {
+		return
+	}
+	buf.Add(&sync_db.SyncRecordV2{
+		Key:         obj.Key(),
+		SourceMtime: rec.SourceMtime,
+		SourceSize:  rec.SourceSize,
+		TargetSize:  0,
+		Diff:        true,
+		Status:      sync_db.GateStatusSrcUpdated,
+		ErrorMsg:    srcUpdatedNote(rec.SourceSize, obj.Size(), rec.SourceMtime),
+	})
+}
+
+// srcUpdatedNote 生成 src_updated 记录的可读诊断信息。
+func srcUpdatedNote(oldSize, newSize int64, mtime time.Time) string {
+	return fmt.Sprintf("source size changed %d -> %d bytes while mtime stayed %s; "+
+		"destination holds the old content and was NOT overwritten",
+		oldSize, newSize, mtime.UTC().Format(time.RFC3339))
 }
 
 // -------------------- 兼容函数 --------------------

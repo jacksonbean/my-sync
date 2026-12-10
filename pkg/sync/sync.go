@@ -239,6 +239,39 @@ var (
 // gateDiffSampleLimit 是收尾明细里最多列出的分叉对象数。
 const gateDiffSampleLimit = 20
 
+// gateSrcUpdatedCount 统计"第一层门卫发现源端 mtime 未变但 size 变了"的对象数。
+// 这批对象源端内容被"保留 mtime"的方式覆盖过（cp -p / rsync -t / touch -r /
+// 原地改写），目标端仍是旧副本。**不自动覆盖**——目标端可能已被应用改写，判错就是
+// 静默毁数据——只写 gate 表 status='src_updated' + 明细表，并让退出码非 0，
+// 由用户/应用决定是否用 --files-from + --force-update 补。
+// 由 Sync() 开头重置。
+var gateSrcUpdatedCount int64
+
+// gateSrcUpdatedSamples 保存前 gateDiffSampleLimit 个 src_updated 对象的诊断信息，
+// 避免海量命中时把日志刷爆；完整清单在 gate 表里（WHERE status='src_updated'）。
+var (
+	gateSrcUpdatedMu      sync.Mutex
+	gateSrcUpdatedSamples []string
+)
+
+// gateFastSkipCount 统计"走了第一层快速路径（mtime+size 均未变 → GateSkip）"的对象数。
+// 这些对象本次**没有**验证内容一致性：mtime+size 双一致时，listing 层面没有任何
+// 信号能区分内容变没变（同长度原地改写就查不出来）。这个数字以前完全不可见，
+// 收尾打出来是为了让用户知道快速路径到底跳过了多少、其中有多少未经验证。
+// 由 Sync() 开头重置。
+var gateFastSkipCount int64
+
+// recordGateSrcUpdated 记录一个"源端 mtime 未变但 size 变了"的对象。
+func recordGateSrcUpdated(key string, oldSize, newSize int64) {
+	atomic.AddInt64(&gateSrcUpdatedCount, 1)
+	gateSrcUpdatedMu.Lock()
+	if len(gateSrcUpdatedSamples) < gateDiffSampleLimit {
+		gateSrcUpdatedSamples = append(gateSrcUpdatedSamples,
+			fmt.Sprintf("%s (src %d B -> %d B)", key, oldSize, newSize))
+	}
+	gateSrcUpdatedMu.Unlock()
+}
+
 // recordGateDiffSkip 记录一个"被第二层门卫跳过、且目标端大小与源不一致"的对象。
 // 分叉判定与 gate.RecordSkip 的 diff 完全一致：targetSize 为 0 时不算分叉
 // （部分后端的 listing 对未知大小报 0，误判成"大小不一致"会污染告警）。
@@ -1803,7 +1836,10 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 		skippedBytes.IncrInt64(obj.Size())
 		incrHandled(1)
 		if syncDbService != nil {
-			if status == sync_db.StatusDstMissing {
+			// dst_missing / src_updated 绕过 --db-record-status 白名单：这两个状态
+			// 默认不在白名单里（默认只留 copied,failed），而它们恰恰是用户最需要
+			// 能查出来的——一个意味着目标端被删了没补，一个意味着源端变了没同步。
+			if status == sync_db.StatusDstMissing || status == sync_db.StatusSrcUpdated {
 				recordModeObject(obj.Key(), obj.Key(), obj.Size(), time.Now(), status, errMsg)
 			} else {
 				recordSyncObject(syncDbJobID, obj.Key(), obj.Size(), time.Now(), status, errMsg)
@@ -1889,6 +1925,9 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 				if dstExists {
 					// 目标端有：正常跳过（gate 记录有效），消费掉这个 dst key
 					dstobj = nil
+					// 计入"未经验证"：mtime+size 双一致时 listing 层面没有任何信号
+					// 能区分内容变没变（同长度原地改写查不出来），这个数字收尾要打。
+					atomic.AddInt64(&gateFastSkipCount, 1)
 					skipIt(obj)
 				} else {
 					// 目标端没有：不自动补复制——目标端的删除可能是业务上主动的，
@@ -1900,6 +1939,34 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 					skipItAs(obj, sync_db.StatusDstMissing,
 						"gate 记录显示上次已同步成功，但目标端对象不存在（可能被外部删除）；未自动复制，如需补回请用 --force-update")
 				}
+				continue
+			}
+			if result == sync_db.GateSrcUpdated {
+				// 源端 mtime 未变但 size 变了：源端内容被"保留 mtime"的方式覆盖过
+				// （cp -p / rsync -t / touch -r / tar 解压 / 原地改写），目标端仍是旧副本。
+				// 以前这里直接 GateSkip——连目标端 Head 都不发，源目不一致完全静默。
+				//
+				// **不自动覆盖**：目标端可能已被应用改写，判错就是静默毁数据。
+				// 只写 gate 表 status='src_updated'（保持上次成功同步的 mtime/size，
+				// 让告警持续到问题真正被解决）+ 明细表，退出码非 0，
+				// 由用户/应用用 --files-from + --force-update 决定是否补。
+				//
+				// dstobj 处理与 dst_missing 一致：匹配则消费，不匹配则保持不动
+				// （它是目标端更靠后的 key，后续 src 对象仍要与它比较）。
+				if dstobj != nil && obj.Key() == dstobj.Key() {
+					dstobj = nil
+				}
+				if gateBuf != nil && gobj.rec != nil {
+					RecordSrcUpdated(gateBuf, obj, gobj.rec)
+				}
+				note := "source changed without mtime change; destination not overwritten"
+				if gobj.rec != nil {
+					note = srcUpdatedNote(gobj.rec.SourceSize, obj.Size(), gobj.rec.SourceMtime)
+					recordGateSrcUpdated(obj.Key(), gobj.rec.SourceSize, obj.Size())
+				} else {
+					recordGateSrcUpdated(obj.Key(), 0, obj.Size())
+				}
+				skipItAs(obj, sync_db.StatusSrcUpdated, note)
 				continue
 			}
 			// GateMissing / GateNeedSecondGate → 继续走第二层
@@ -2817,6 +2884,11 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	gateDiffSkipMu.Lock()
 	gateDiffSkipSamples = nil
 	gateDiffSkipMu.Unlock()
+	atomic.StoreInt64(&gateSrcUpdatedCount, 0)
+	gateSrcUpdatedMu.Lock()
+	gateSrcUpdatedSamples = nil
+	gateSrcUpdatedMu.Unlock()
+	atomic.StoreInt64(&gateFastSkipCount, 0)
 
 	// Init CSV output if configured
 	if config.OutputFile != "" {
@@ -3260,6 +3332,9 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			if n := atomic.LoadInt64(&dstMissingCount); n > 0 {
 				msg += fmt.Sprintf(", dst-missing: %d", n)
 			}
+			if n := atomic.LoadInt64(&gateSrcUpdatedCount); n > 0 {
+				msg += fmt.Sprintf(", src-updated: %d", n)
+			}
 			if lost := total - handled.Current() - extra.Current(); lost > 0 {
 				msg += fmt.Sprintf(", lost: %d", lost)
 				var lostKeys []string
@@ -3335,15 +3410,39 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 					logger.Warnf("First %d of them (key, src/dst size): %v", len(samples), samples)
 				}
 			}
+			// 第一层门卫发现"源端 mtime 未变但 size 变了"：源端内容被保留 mtime 的方式
+			// 覆盖过，目标端仍是旧副本，且**没有**被覆盖（判错就是静默毁数据）。
+			// 必须让用户看得见：以前这条路径直接 GateSkip，连目标端 Head 都不发。
+			if n := atomic.LoadInt64(&gateSrcUpdatedCount); n > 0 {
+				gateSrcUpdatedMu.Lock()
+				samples := append([]string(nil), gateSrcUpdatedSamples...)
+				gateSrcUpdatedMu.Unlock()
+				logger.Warnf("%d object(s) changed on the source WITHOUT an mtime change (the source was overwritten by something that "+
+					"preserves mtime, e.g. cp -p / rsync -t / touch -r). They were NOT copied — overwriting the destination could destroy "+
+					"data written there by the application. "+
+					"Query the gate table for status='src_updated' to review them, then re-sync those keys with "+
+					"--files-from <list> --force-update once you have confirmed the destination copy is stale.", n)
+				if len(samples) > 0 {
+					logger.Warnf("First %d of them (key, src size then -> now): %v", len(samples), samples)
+				}
+			}
+			// 第一层快速路径跳过的对象数：mtime+size 双一致时 listing 层面没有任何信号
+			// 能区分内容变没变（同长度原地改写查不出来）。这个数字以前完全不可见，
+			// 打出来是为了让用户知道快速路径跳过了多少、其中有多少未经验证。
+			if n := atomic.LoadInt64(&gateFastSkipCount); n > 0 {
+				logger.Infof("%d object(s) were skipped by the first-layer gate (source mtime and size both unchanged since the last "+
+					"successful sync). Their content consistency was NOT verified in this run: an in-place rewrite that keeps both "+
+					"mtime and size is invisible at listing level. Use --check-all if you need content verification.", n)
+			}
 			// End db job (Close first to flush all records, then update stats)
 			if syncDbService != nil {
 				_ = syncDbService.Close()
 				jobStatus := sync_db.JobCompleted
 				if abortErr != nil || (failed != nil && failed.Current() > 0) || total > handled.Current()+extra.Current() ||
-					atomic.LoadInt64(&dstMissingCount) > 0 {
+					atomic.LoadInt64(&dstMissingCount) > 0 || atomic.LoadInt64(&gateSrcUpdatedCount) > 0 {
 					// 存在失败对象、lost 对象（已扫描但未被处理），或 dst_missing 对象
-					// （gate 记录说同步过、但目标端已不存在且未自动补复制）时，
-					// job 标记为 failed，避免把未完成的迁移误判为成功。
+					// （gate 记录说同步过、但目标端已不存在且未自动补复制），或 src_updated 对象
+					// （源端内容变了但没同步）时，job 标记为 failed，避免把未完成的迁移误判为成功。
 					// dst_missing 之前只让 job 记 completed、退出码 0，
 					// nohup + cron 按退出码判断的流水线完全感知不到。
 					jobStatus = sync_db.JobFailed
@@ -3393,6 +3492,21 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 				}
 				return fmt.Errorf("%d object(s) recorded as synced in the gate table no longer exist on the destination "+
 					"and were NOT copied back; re-run with --force-update to restore them", n)
+			}
+			// src_updated 同样要非零退出：源端内容已经变了但目标端还是旧副本，
+			// 迁移并没有真正完成。收尾告警只在有人读日志时才可见，
+			// 退出码是 nohup/编排系统唯一可靠的信号。
+			// 不自动覆盖的设计不变（目标端可能已被应用改写），仍需用户确认后
+			// 用 --files-from + --force-update 补。
+			if n := atomic.LoadInt64(&gateSrcUpdatedCount); n > 0 {
+				if checkpointMgr != nil {
+					if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
+						logger.Warnf("Failed to save checkpoint after src-updated: %v", e)
+					}
+				}
+				return fmt.Errorf("%d object(s) changed on the source without an mtime change and were NOT copied "+
+					"(the destination may hold newer application data); query the gate table for status='src_updated', "+
+					"then re-sync those keys with --files-from <list> --force-update", n)
 			}
 			if checkpointMgr != nil && abortErr == nil {
 				if e := checkpointMgr.DeleteCheckpoint(); e != nil {

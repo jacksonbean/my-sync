@@ -30,6 +30,12 @@ const (
 	// 第一层门卫不会自动补复制——目标端的删除可能是业务上主动的，复制回来等于复活
 	// 已删除的数据——只记录下来让用户自行决定是否补（--force-update）。
 	StatusDstMissing ObjectStatus = "dst_missing"
+	// StatusSrcUpdated: 源端 mtime 与 gate 记录一致、但 size 变了（源端内容被"保留
+	// mtime"的方式覆盖过），目标端仍是旧副本。不自动覆盖——目标端可能已被应用改写，
+	// 判错就是静默毁数据——只记录下来让用户/应用自己决定是否补（--force-update）。
+	// 与 StatusDstMissing 一样绕过 --db-record-status 白名单：它默认不在白名单里，
+	// 而这批 key 正是用户最需要能查出来的。
+	StatusSrcUpdated ObjectStatus = "src_updated"
 )
 
 // JobStatus is the overall sync job status.

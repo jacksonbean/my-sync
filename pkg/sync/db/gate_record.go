@@ -65,7 +65,17 @@ const (
 	GateSkip           GateResult = iota // 第一层直接跳过，不进第二层
 	GateNeedSecondGate                   // 第一层放行，需要第二层目标端 Head 确认
 	GateMissing                          // DB 记录缺失（等同于 NeedSecondGate，语义上更明确）
+	// GateSrcUpdated: 源端 mtime 与 gate 记录一致、但 size 变了。
+	// 说明源端内容被"保留 mtime"的方式覆盖过（cp -p / rsync -t / touch -r / 原地改写），
+	// 目标端仍是旧副本。不自动覆盖——目标端可能已被应用改写，判错就是静默毁数据——
+	// 只记录 src_updated，让用户/应用自己决定是否用 --files-from + --force-update 补。
+	GateSrcUpdated
 )
+
+// GateStatusSrcUpdated 是写入 gate 表 status 列的取值，表示"源端已更新、目标端未同步"。
+// 必须与 firstGate 的状态白名单保持一致，否则这些对象每轮运行都会被放行到第二层，
+// 第一层快速路径对它们永久失效。
+const GateStatusSrcUpdated = "src_updated"
 
 // DbGateService 是第一层门卫的数据层接口。
 // 使用原生 database/sql，不引入 gorm。
