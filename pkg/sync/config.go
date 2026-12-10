@@ -83,14 +83,12 @@ type Config struct {
 	PreserveMeta         bool
 	TransformMeta        bool
 	DbDSN                string
-	GateTable            string
+	GateMode             string // --gate: auto（默认）/ on / off
 	Scan                 bool
 	ScanSingle           bool
 	OutputFile           string
 	FullKey              bool
 	DbRecordStatus       []string
-	DoubleCheck          bool
-	FixMeta              bool
 	Flatten              bool
 
 	rules          []rule
@@ -246,14 +244,12 @@ func NewConfigFromCli(c *cli.Context) *Config {
 		PreserveMeta:         c.Bool("preserve-meta"),
 		TransformMeta:        c.Bool("transform-meta"),
 		DbDSN:                c.String("db"),
-		GateTable:            c.String("gate-table"),
+		GateMode:             c.String("gate"),
 		Scan:                 c.Bool("scan"),
 		ScanSingle:           c.Bool("scan-single"),
 		OutputFile:           c.String("output"),
 		FullKey:              c.Bool("full-key"),
 		DbRecordStatus:       c.StringSlice("db-record-status"),
-		DoubleCheck:          c.Bool("double-check"),
-		FixMeta:              c.Bool("fix-meta"),
 		Flatten:              c.Bool("flatten"),
 		Env:                  make(map[string]string),
 	}

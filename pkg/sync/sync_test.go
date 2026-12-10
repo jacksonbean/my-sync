@@ -1147,7 +1147,10 @@ func TestScanSingleFullKey(t *testing.T) {
 			outputCSVFile = nil
 		}()
 
-		if err := scanSingle(wrapped, &Config{FullKey: fullKey}); err != nil {
+		// MaxSize 必须给：scan 模式现在会走 filterKey（与正常同步路径一致），
+		// 零值 Config 的 MaxSize=0 会把所有非空对象过滤掉。
+		// 生产路径由 NewConfigFromCli 保证未指定 --max-size 时为 math.MaxInt64。
+		if err := scanSingle(wrapped, &Config{FullKey: fullKey, MaxSize: math.MaxInt64}); err != nil {
 			t.Fatalf("scanSingle: %v", err)
 		}
 		outputCSV.Flush()

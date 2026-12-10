@@ -2,6 +2,7 @@ package sync
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
@@ -209,6 +210,12 @@ type GateRecordBuffer struct {
 	done    chan struct{}
 	stopped chan struct{}
 	closed  bool
+
+	// 写入可观测性：saved 成功落库条数，dropped 因 BatchSaveRecords 失败被丢弃条数。
+	// 丢弃的记录不会重试（见 Flush），若 dropped > 0，下一轮 gate 会把对应对象
+	// 当作"无记录"重新走目标端 Head —— 结果正确但会白白多一轮目标端 API 调用。
+	savedCount   int64
+	droppedCount int64
 }
 
 // NewGateRecordBuffer 创建缓冲写入器。
@@ -247,6 +254,11 @@ func (b *GateRecordBuffer) Add(rec *sync_db.SyncRecordV2) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		// 关闭后仍在投递（abortSync 路径下 worker 泄漏到进程退出、仍在调
+		// RecordSuccess/RecordFailure）必须计入 dropped，否则收尾的
+		// "Gate records: N saved, M dropped" 会低报真实丢失量，
+		// "saved==0 && dropped==0 && copied>0" 那条不变量告警也可能被漏掉。
+		atomic.AddInt64(&b.droppedCount, 1)
 		return
 	}
 	b.batch = append(b.batch, rec)
@@ -274,10 +286,21 @@ func (b *GateRecordBuffer) Flush() error {
 	b.mu.Unlock()
 
 	if err := b.svc.BatchSaveRecords(batch); err != nil {
+		atomic.AddInt64(&b.droppedCount, int64(len(batch)))
 		logger.Warnf("GateRecordBuffer flush failed (dropped %d records): %s", len(batch), err)
 		return err
 	}
+	atomic.AddInt64(&b.savedCount, int64(len(batch)))
 	return nil
+}
+
+// Stats 返回本缓冲累计成功落库与被丢弃的记录数。
+// 调用方应在 Close() 之后调用（Close 会做最后一次 Flush）。
+func (b *GateRecordBuffer) Stats() (saved, dropped int64) {
+	if b == nil {
+		return 0, 0
+	}
+	return atomic.LoadInt64(&b.savedCount), atomic.LoadInt64(&b.droppedCount)
 }
 
 // Close 关闭缓冲，刷完剩余数据。线程安全。

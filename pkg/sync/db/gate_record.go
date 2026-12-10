@@ -19,7 +19,7 @@ import (
 //	CREATE TABLE IF NOT EXISTS sync_records_v2 (
 //	  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 //	  key_hash CHAR(32) NOT NULL,
-//	  key VARCHAR(768) NOT NULL,
+//	  key TEXT NOT NULL,                   -- 对象 key 上限 1024 字节，不能用 VARCHAR(768)
 //	  source_mtime DATETIME NOT NULL,          -- 为兼容老 MySQL 不保留毫秒
 //	  source_size BIGINT DEFAULT 0,
 //	  target_size BIGINT DEFAULT 0,
@@ -96,28 +96,10 @@ type DbGateService interface {
 // 使用原生 database/sql，不引入 gorm。
 
 // ResolveGateTableName 解析 gate 表名。
-// 规则：
-//  1. 如果 userTable 非空，使用用户指定的表名（需合法化）。
-//  2. 如果 userTable 为空，自动生成：sync_records_v2_ + md5(src|dst)[:8]。
-//
-// 合法化：将非法字符替换为下划线，确保长度不超过 64（MySQL 表名限制）。
-func ResolveGateTableName(userTable, src, dst string) string {
-	if userTable != "" {
-		clean := make([]rune, 0, len(userTable))
-		for _, r := range userTable {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-				clean = append(clean, r)
-			} else {
-				clean = append(clean, '_')
-			}
-		}
-		result := string(clean)
-		if len(result) > 64 {
-			result = result[:64]
-		}
-		return result
-	}
-
+// 表名完全由源端与目标端决定：sync_records_v2_ + md5(src|dst)[:8]。
+// 同一对 src/dst 的多次运行必然落在同一张表上，因此增量跳过记录天然跨运行复用；
+// 不同的 src/dst 组合各自一张表，不会互相污染。
+func ResolveGateTableName(src, dst string) string {
 	h := md5.New()
 	fmt.Fprintf(h, "%s|%s", src, dst)
 	hash := fmt.Sprintf("%x", h.Sum(nil))[:8]

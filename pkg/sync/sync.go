@@ -215,6 +215,43 @@ var syncDbJobID string
 var scannedKeys sync.Map
 var scannedKeysCount int64
 
+// dstMissingCount 统计"gate 表说上次同步成功、但目标端对象已不存在"的对象数。
+// 这些对象不会被自动补复制（目标端的删除可能是业务上主动的），只以
+// StatusDstMissing 落明细表；收尾时 Warnf 汇总，让这件事一定可见。
+// 由 Sync() 开头重置。
+var dstMissingCount int64
+
+// gateDiffSkipCount 统计"被第二层门卫跳过、且目标端大小与源不一致"的对象数。
+// 第二层只比 mtime（dst.mtime >= src.mtime 就跳过，保护目标端被外部改写的新数据），
+// 所以被跳过的对象里混着两类：目标端只是被 touch 过（内容没变），以及目标端内容
+// 已经和源分叉。后者会以 diff=1 写进 gate 表，但 DB 里看不见；这里计数并保留少量
+// 样本，收尾统一 Warnf 汇总——nohup 后台跑完也能直接从日志里看出有几个分叉对象。
+// 由 Sync() 开头重置。
+var gateDiffSkipCount int64
+
+// gateDiffSkipSamples 保存前 gateDiffSampleLimit 个分叉对象的诊断信息，
+// 避免海量分叉时把日志刷爆；完整清单在 gate 表里（WHERE diff=1）。
+var (
+	gateDiffSkipMu      sync.Mutex
+	gateDiffSkipSamples []string
+)
+
+// gateDiffSampleLimit 是收尾明细里最多列出的分叉对象数。
+const gateDiffSampleLimit = 20
+
+// recordGateDiffSkip 记录一个"被第二层门卫跳过、且目标端大小与源不一致"的对象。
+// 分叉判定与 gate.RecordSkip 的 diff 完全一致：targetSize 为 0 时不算分叉
+// （部分后端的 listing 对未知大小报 0，误判成"大小不一致"会污染告警）。
+func recordGateDiffSkip(key string, srcSize, dstSize int64) {
+	atomic.AddInt64(&gateDiffSkipCount, 1)
+	gateDiffSkipMu.Lock()
+	if len(gateDiffSkipSamples) < gateDiffSampleLimit {
+		gateDiffSkipSamples = append(gateDiffSkipSamples,
+			fmt.Sprintf("%s (src %d B, dst %d B)", key, srcSize, dstSize))
+	}
+	gateDiffSkipMu.Unlock()
+}
+
 // scannedKeysLimit 是 lost 诊断跟踪的 key 数量上限。
 // 每 key 约 120-200 字节，100 万条封顶约 120-200MB 内存。
 const scannedKeysLimit = 1_000_000
@@ -248,7 +285,6 @@ func maskStorageURL(s fmt.Stringer) string {
 
 var outputCSV *csv.Writer
 var outputCSVFile *os.File
-var doubleCheckPass int // 0 = first pass, 1 = second pass
 
 func incrTotal(n int64) {
 	totalHandled.Add(n)
@@ -730,7 +766,10 @@ func doCopySingle(src, dst object.ObjectStorage, key string, size int64, calChks
 		}
 		r := &chksumReader{in, 0, calChksum}
 		if err == nil {
-			srcMeta := getAndCacheSrcMeta(src, key)
+			srcMeta, metaErr := getAndCacheSrcMeta(src, key)
+			if metaErr != nil {
+				return 0, metaErr
+			}
 			if mp, ok2 := dst.(object.MetadataPutter); ok2 {
 				err = mp.PutWithMeta(ctx, key, &withProgress{r}, srcMeta)
 				return r.chksum, err
@@ -743,12 +782,15 @@ func doCopySingle(src, dst object.ObjectStorage, key string, size int64, calChks
 }
 
 // getAndCacheSrcMeta retrieves metadata from source and applies preserveMeta settings.
-func getAndCacheSrcMeta(src object.ObjectStorage, key string) object.ObjectMeta {
-	srcMeta, _ := getSrcMeta(src, key)
+func getAndCacheSrcMeta(src object.ObjectStorage, key string) (object.ObjectMeta, error) {
+	srcMeta, err := getSrcMeta(src, key)
+	if err != nil {
+		return object.ObjectMeta{}, err
+	}
 	if !preserveMeta {
 		srcMeta.Metadata = nil
 	}
-	return srcMeta
+	return srcMeta, nil
 }
 
 func doCopySingle0(src, dst object.ObjectStorage, key string, size int64, calChksum bool) (uint32, error) {
@@ -758,15 +800,19 @@ func doCopySingle0(src, dst object.ObjectStorage, key string, size int64, calChk
 	}()
 	var in io.ReadCloser
 	var err error
-	srcMeta := getAndCacheSrcMeta(src, key)
-	if size == 0 {
-		if key == "" && !object.IsFileSystem(dst) {
-			ps := strings.SplitN(dst.String(), "/", 4)
-			if len(ps) == 4 && ps[3] == "" {
-				logger.Warnf("empty key is not support by %s, ignore it", dst)
-				return 0, nil
-			}
+	// 先判"目标端不支持空 key"并提前返回：Head("") 的失败不能被当成复制失败。
+	if size == 0 && key == "" && !object.IsFileSystem(dst) {
+		ps := strings.SplitN(dst.String(), "/", 4)
+		if len(ps) == 4 && ps[3] == "" {
+			logger.Warnf("empty key is not support by %s, ignore it", dst)
+			return 0, nil
 		}
+	}
+	srcMeta, err := getAndCacheSrcMeta(src, key)
+	if err != nil {
+		return 0, err
+	}
+	if size == 0 {
 		if object.IsFileSystem(src) {
 			// for check permissions
 			r, err := src.Get(ctx, key, 0, -1)
@@ -797,12 +843,23 @@ func doCopySingle0(src, dst object.ObjectStorage, key string, size int64, calChk
 }
 
 // getSrcMeta retrieves metadata (content-type and user-defined headers) from source object.
-func getSrcMeta(src object.ObjectStorage, key string) (object.ObjectMeta, bool) {
-	srcObj, err := src.Head(ctx, key)
+//
+// Head 走 headWithRetry（3 次重试），并且**不再吞错**：一次瞬时 429/超时如果被当成
+// "源端没有元数据"，空 ObjectMeta 会被写进目标端——Content-Type 变成 SDK 猜的值、
+// user metadata 直接丢失——而对象仍会被记成 copied、gate 仍会 RecordSuccess，
+// 事后从 DB 完全查不出来。
+//
+// 源对象在 listing 之后被删除时返回 utils.ErrSkipped，与 doCopySingle0 原有的
+// "Get 失败 + Head 确认不存在 → skipped" 语义保持一致。
+func getSrcMeta(src object.ObjectStorage, key string) (object.ObjectMeta, error) {
+	srcObj, notExists, err := headWithRetry(src, key)
 	if err != nil {
-		return object.ObjectMeta{}, false
+		return object.ObjectMeta{}, fmt.Errorf("head source %s: %w", key, err)
 	}
-	return srcMetaOf(srcObj), true
+	if notExists {
+		return object.ObjectMeta{}, utils.ErrSkipped
+	}
+	return srcMetaOf(srcObj), nil
 }
 
 // transformMetadata renames the ecs_meta_version key to ecs-meta-version and
@@ -1263,14 +1320,16 @@ func copyData(src, dst object.ObjectStorage, key string, size int64, mtime time.
 		}
 		if upload == nil {
 			// Try metadata-aware multipart upload (always for ContentType)
-			if srcMeta, ok := getSrcMeta(src, key); ok {
-				if !preserveMeta {
-					srcMeta.Metadata = nil
-				}
-				if srcMeta.ContentType != "" || len(srcMeta.Metadata) > 0 {
-					if mc, ok2 := dst.(object.MetadataMultipartCreator); ok2 {
-						upload, err = mc.CreateMultipartUploadWithMeta(ctx, key, srcMeta)
-					}
+			srcMeta, metaErr := getSrcMeta(src, key)
+			if metaErr != nil {
+				return 0, metaErr
+			}
+			if !preserveMeta {
+				srcMeta.Metadata = nil
+			}
+			if srcMeta.ContentType != "" || len(srcMeta.Metadata) > 0 {
+				if mc, ok2 := dst.(object.MetadataMultipartCreator); ok2 {
+					upload, err = mc.CreateMultipartUploadWithMeta(ctx, key, srcMeta)
 				}
 			}
 			if upload == nil {
@@ -1730,7 +1789,10 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 		}
 	}()
 
-	skipIt := func(obj object.Object) {
+	// skipItAs 记录一次跳过。status 默认为 StatusSkipped；传入 StatusDstMissing 时
+	// 走 recordModeObject 绕过 --db-record-status 白名单，保证"目标端被外部删除"
+	// 这件事一定落库可见（与 lost 的处理方式一致）。
+	skipItAs := func(obj object.Object, status sync_db.ObjectStatus, errMsg string) {
 		untrackScannedKey(obj.Key())
 		if checkpointMgr != nil {
 			checkpointMgr.UpdateLastListedKey(prefix, obj)
@@ -1741,8 +1803,16 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 		skippedBytes.IncrInt64(obj.Size())
 		incrHandled(1)
 		if syncDbService != nil {
-			recordSyncObject(syncDbJobID, obj.Key(), obj.Size(), time.Now(), sync_db.StatusSkipped, "")
+			if status == sync_db.StatusDstMissing {
+				recordModeObject(obj.Key(), obj.Key(), obj.Size(), time.Now(), status, errMsg)
+			} else {
+				recordSyncObject(syncDbJobID, obj.Key(), obj.Size(), time.Now(), status, errMsg)
+			}
 		}
+	}
+
+	skipIt := func(obj object.Object) {
+		skipItAs(obj, sync_db.StatusSkipped, "")
 	}
 
 	sendTask := func(obj object.Object) {
@@ -1812,10 +1882,24 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 		if useFirstGate {
 			result := firstGate(obj, gobj.rec, config.ForceUpdate)
 			if result == sync_db.GateSkip {
-				if dstobj != nil && obj.Key() == dstobj.Key() {
+				// 双指针已经对齐：dstobj == nil 表示目标端列表耗尽，
+				// obj.Key() < dstobj.Key() 表示目标端没有这个 key——两种都说明
+				// 目标端确实不存在该对象，此时 gate 表的 success 记录已过期。
+				dstExists := dstobj != nil && obj.Key() == dstobj.Key()
+				if dstExists {
+					// 目标端有：正常跳过（gate 记录有效），消费掉这个 dst key
 					dstobj = nil
+					skipIt(obj)
+				} else {
+					// 目标端没有：不自动补复制——目标端的删除可能是业务上主动的，
+					// 复制回来等于复活已删除的数据。只记录 dst_missing（绕过
+					// --db-record-status 白名单），让用户查明细表后自行决定是否
+					// 用 --force-update 补。dstobj 保持不动：它是目标端更靠后的
+					// key，后续 src 对象仍要与它比较。
+					atomic.AddInt64(&dstMissingCount, 1)
+					skipItAs(obj, sync_db.StatusDstMissing,
+						"gate 记录显示上次已同步成功，但目标端对象不存在（可能被外部删除）；未自动复制，如需补回请用 --force-update")
 				}
-				skipIt(obj)
 				continue
 			}
 			// GateMissing / GateNeedSecondGate → 继续走第二层
@@ -1871,6 +1955,12 @@ func produce(tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, 
 					// 被第二层门卫跳过（目标 mtime 更新，保护目标端）
 					if gateBuf != nil && targetSize != 0 {
 						RecordSkip(gateBuf, obj, targetSize)
+					}
+					// 目标端大小与源不一致 = 源目内容已经分叉（目标端被外部改写）。
+					// 跳过本身是设计意图，但这件事以前只写进 gate 表的 diff 列、运行时
+					// 一条日志都不打，nohup 后台跑完只看到 skipped: N，看不出里面有分叉对象。
+					if targetSize != 0 && obj.Size() != targetSize {
+						recordGateDiffSkip(obj.Key(), obj.Size(), targetSize)
 					}
 					skipIt(obj)
 				}
@@ -1958,6 +2048,16 @@ func parseIncludeRules(args []string) (rules []rule) {
 		}
 	}
 	return
+}
+
+// modeRules 返回独立模式（scan / scan-single / flatten）使用的 include/exclude 规则。
+// 这些模式在 Sync() 里 early return，早于正常管线给 config.rules 赋值（见 Sync 末尾的
+// parseIncludeRules），所以那里 config.rules 恒为空，必须自己从 argv 解析。
+func modeRules(config *Config) []rule {
+	if len(config.rules) > 0 {
+		return config.rules
+	}
+	return parseIncludeRules(os.Args)
 }
 
 func filterKey(o object.Object, now time.Time, rules []rule, config *Config) bool {
@@ -2434,13 +2534,14 @@ func formatMtime(t time.Time) string {
 }
 
 func scanSingle(src object.ObjectStorage, config *Config) error {
-	srcObjects, err := listAll(src, "", "", "", true, true)
+	srcObjects, err := listAll(src, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list source: %w", err)
 	}
 
 	var total int64
 	startTime := time.Now()
+	rules := modeRules(config)
 	keyPrefix := ""
 	if config.FullKey {
 		keyPrefix = object.GetPrefix(src)
@@ -2455,6 +2556,11 @@ func scanSingle(src object.ObjectStorage, config *Config) error {
 			// listAll 在 listing 失败（如 key 乱序）时发送 nil 哨兵；
 			// 与 scanOnly 保持一致：显式报错，而不是把不完整的结果标记为 completed。
 			return fmt.Errorf("listing source failed, scanned only %d objects", total)
+		}
+		// scan 模式以前完全不过滤，--include/--exclude/--max-size/--max-age/... 全部静默失效，
+		// 结果里混着本该排除的对象。这里与正常同步路径（produce 里的 filter）保持一致。
+		if !filterKey(obj, startTime, rules, config) {
+			continue
 		}
 		total++
 		key := keyPrefix + obj.Key()
@@ -2492,33 +2598,42 @@ func scanSingle(src object.ObjectStorage, config *Config) error {
 
 // scanOnlyCSV compares source and destination objects and writes results to CSV only (no DB).
 // 与 scanOnly 相同的双 List 归并对比，零 Head 调用；mtime 直接取自 List 返回的 LastModified。
-func scanOnlyCSV(src, dst object.ObjectStorage) error {
-	srcObjects, err := listAll(src, "", "", "", true, true)
+func scanOnlyCSV(src, dst object.ObjectStorage, config *Config) error {
+	srcObjects, err := listAll(src, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list source: %w", err)
 	}
-	dstObjects, err := listAll(dst, "", "", "", true, true)
+	dstObjects, err := listAll(dst, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list destination: %w", err)
 	}
 	outputCSV.Write([]string{"source_key", "size", "status", "source_mtime", "target_mtime"})
 
 	var total int64
+	startTime := time.Now()
+	rules := modeRules(config)
 	write := func(key string, size int64, status sync_db.ObjectStatus, srcMtime, dstMtime time.Time) {
 		outputCSV.Write([]string{key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
 	}
 
 	var scanErr error
 	pull := func(ch <-chan object.Object, name string) (object.Object, bool) {
-		o, ok := <-ch
-		if !ok {
-			return nil, false
+		for {
+			o, ok := <-ch
+			if !ok {
+				return nil, false
+			}
+			if o == nil {
+				scanErr = fmt.Errorf("listing %s failed", name)
+				return nil, false
+			}
+			// 两端用同一套规则过滤，与正常同步路径（produce 里的 filter）保持一致；
+			// 以前 scan 模式完全不过滤，include/exclude/size/age 全部静默失效。
+			if !filterKey(o, startTime, rules, config) {
+				continue
+			}
+			return o, true
 		}
-		if o == nil {
-			scanErr = fmt.Errorf("listing %s failed", name)
-			return nil, false
-		}
-		return o, true
 	}
 
 	srcObj, srcOK := pull(srcObjects, "source")
@@ -2563,21 +2678,22 @@ func scanOnlyCSV(src, dst object.ObjectStorage) error {
 // scanOnly compares source and destination objects without copying, recording results to db.
 // 双 List 归并对比：src/dst 均按 key 字典序流式列出，双指针推进，全程零 Head 调用，
 // 速度与 --scan-single 同量级（仅多目标端一遍 List）。
-func scanOnly(src, dst object.ObjectStorage) error {
-	srcObjects, err := listAll(src, "", "", "", true, true)
+func scanOnly(src, dst object.ObjectStorage, config *Config) error {
+	srcObjects, err := listAll(src, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list source: %w", err)
 	}
-	dstObjects, err := listAll(dst, "", "", "", true, true)
+	dstObjects, err := listAll(dst, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list destination: %w", err)
 	}
 
 	var total, matches, differs, missing, extras int64
 	startTime := time.Now()
+	rules := modeRules(config)
 
 	if outputCSV != nil {
-		outputCSV.Write([]string{"source_key", "size", "content_type", "status", "source_mtime", "target_mtime"})
+		outputCSV.Write([]string{"source_key", "size", "status", "source_mtime", "target_mtime"})
 	}
 
 	record := func(key string, size int64, status sync_db.ObjectStatus, isExtra bool, srcMtime, dstMtime time.Time) {
@@ -2600,7 +2716,7 @@ func scanOnly(src, dst object.ObjectStorage) error {
 			_ = syncDbService.RecordObject(rec)
 		}
 		if outputCSV != nil {
-			outputCSV.Write([]string{key, fmt.Sprintf("%d", size), "", string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
+			outputCSV.Write([]string{key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
 		}
 	}
 
@@ -2608,15 +2724,22 @@ func scanOnly(src, dst object.ObjectStorage) error {
 	// 收到 nil 表示 listing 失败，记录到 scanErr 后停止。
 	var scanErr error
 	pull := func(ch <-chan object.Object, name string) (object.Object, bool) {
-		o, ok := <-ch
-		if !ok {
-			return nil, false
+		for {
+			o, ok := <-ch
+			if !ok {
+				return nil, false
+			}
+			if o == nil {
+				scanErr = fmt.Errorf("listing %s failed", name)
+				return nil, false
+			}
+			// 两端用同一套规则过滤，与正常同步路径（produce 里的 filter）保持一致；
+			// 以前 scan 模式完全不过滤，include/exclude/size/age 全部静默失效。
+			if !filterKey(o, startTime, rules, config) {
+				continue
+			}
+			return o, true
 		}
-		if o == nil {
-			scanErr = fmt.Errorf("listing %s failed", name)
-			return nil, false
-		}
-		return o, true
 	}
 
 	srcObj, srcOK := pull(srcObjects, "source")
@@ -2689,6 +2812,11 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	transformMeta = config.TransformMeta
 	scannedKeys = sync.Map{}
 	atomic.StoreInt64(&scannedKeysCount, 0)
+	atomic.StoreInt64(&dstMissingCount, 0)
+	atomic.StoreInt64(&gateDiffSkipCount, 0)
+	gateDiffSkipMu.Lock()
+	gateDiffSkipSamples = nil
+	gateDiffSkipMu.Unlock()
 
 	// Init CSV output if configured
 	if config.OutputFile != "" {
@@ -2714,6 +2842,13 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		} else {
 			svc, err := sync_db.NewMySQLService(cfg, config.Scan, config.ScanSingle)
 			if err != nil {
+				// 权限不足属于配置问题：--db 账号本来就该能建库建表，
+				// 没有权限就直接失败，不能"记不了明细也照跑"。
+				// 注意：只是「没有建库权限」不会走到这里——库已存在且账号可访问时
+				// db 包会打一条 WARNING 后继续（见 ensureDatabase）。
+				if sync_db.IsPrivilegeError(err) {
+					return fmt.Errorf("--db account lacks the privileges needed to create the sync databases/tables, and the existing ones are not usable by it either: %w", err)
+				}
 				logger.Errorf("Failed to connect to db: %v", err)
 			} else {
 				syncDbService = sync_db.NewAsyncDbService(svc)
@@ -2732,19 +2867,63 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	}
 
 	// ---- 双层门卫初始化 ----
-	if config.DbDSN != "" && !config.Scan && !config.ScanSingle && !config.FixMeta && !config.Flatten {
-		// The Head-driven standalone modes (fix-meta/flatten) bypass the listing
-		// merge join entirely, so they never produce gate records; initializing
-		// the gate for them would only create an unused table.
-		table := sync_db.ResolveGateTableName(config.GateTable, src.String(), dst.String())
+	// --gate 三态：
+	//   auto（默认）随 --db 自动启用；初始化失败只告警并降级，收尾再打一条 NOT active 告警。
+	//   on         门卫是硬要求：配置不适用或初始化失败都直接失败，不允许静默降级。
+	//   off        明确不用门卫，只保留 --db 明细表。
+	// 门卫初始化在 StartJob 之前，此刻还没有任何 job 行或明细记录，提前失败只需关掉 db 服务。
+	abortBeforeRun := func(err error) error {
+		if syncDbService != nil {
+			syncDbService.Close()
+			syncDbService = nil
+		}
+		return err
+	}
+	gateMode := strings.ToLower(strings.TrimSpace(config.GateMode))
+	switch gateMode {
+	case "", "auto", "on", "off":
+	default:
+		return abortBeforeRun(fmt.Errorf("invalid --gate %q: want auto, on or off", config.GateMode))
+	}
+	// The Head-driven standalone mode (flatten) and the scan modes bypass the
+	// listing merge join entirely, so they never produce gate records; initializing the
+	// gate for them would only create an unused table.
+	gateApplicable := config.DbDSN != "" && !config.Scan && !config.ScanSingle && !config.Flatten
+	if gateMode == "on" {
+		if config.DbDSN == "" {
+			return abortBeforeRun(fmt.Errorf("--gate=on requires --db"))
+		}
+		if !gateApplicable {
+			return abortBeforeRun(fmt.Errorf("--gate=on is not supported with --scan/--scan-single/--flatten: those modes never produce gate records"))
+		}
+	}
+	if gateMode == "off" {
+		if gateApplicable {
+			logger.Infof("Two-layer gate disabled by --gate=off; every object will be checked against the destination")
+		}
+	}
+	// gateWanted 记录"本次运行本应有门卫"，用于收尾时区分
+	// "没开门卫是配置使然" 与 "想开门卫但初始化失败被静默降级"。
+	gateWanted := gateApplicable && gateMode != "off"
+	if gateWanted {
+		table := sync_db.ResolveGateTableName(src.String(), dst.String())
 		gs, err := sync_db.NewGateService(config.DbDSN, table)
 		if err != nil {
+			// 权限不足一律致命（即使 --gate=auto）：门卫的库和表都由程序自己建、
+			// 记录也要自己写，账号做不到就是配置问题，静默降级成"没有门卫"只会让人
+			// 以为门卫在工作。库已存在且账号可访问时，缺建库权限不会走到这里。
+			if sync_db.IsPrivilegeError(err) {
+				return abortBeforeRun(fmt.Errorf("--db account lacks the privileges needed to create or write the gate database/table in %s: %w", sync_db.GateDatabase(), err))
+			}
+			if gateMode == "on" {
+				return abortBeforeRun(fmt.Errorf("--gate=on: failed to init gate service: %w", err))
+			}
 			logger.Warnf("Failed to init gate service: %v, falling back to no gate", err)
 		} else {
 			gateSvc = gs
 			defer gs.Close()
 			gateBuf = NewGateRecordBuffer(gs, 500, time.Second)
-			logger.Infof("Two-layer gate enabled with table: %s", table)
+			logger.Infof("Two-layer gate enabled with table: %s (database: %s)", table, sync_db.GateDatabase())
 		}
 	}
 	// ------------------------
@@ -2755,6 +2934,18 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			} else {
 				logger.Infof("Gate records flushed to DB")
 			}
+			saved, dropped := gateBuf.Stats()
+			logger.Infof("Gate records: %d saved, %d dropped", saved, dropped)
+			if dropped > 0 {
+				logger.Warnf("Two-layer gate dropped %d record(s) because the DB write failed — those objects keep no gate record, so the next run re-checks them against the destination.", dropped)
+			}
+			// 不变量：每条 copied 都会走 RecordSuccess 入缓冲，Close 时要么落库要么计入 dropped。
+			// 三者同时为"copied>0 / saved=0 / dropped=0"说明记录根本没进缓冲，gate 表会一直是空的。
+			if saved == 0 && dropped == 0 && copied.Current() > 0 {
+				logger.Warnf("Two-layer gate was active but wrote no records while %d object(s) were copied — the gate table stays empty, so the next run re-checks every object against the destination.", copied.Current())
+			}
+		} else if gateWanted {
+			logger.Warnf("Two-layer gate was NOT active for this run — every object fell back to destination Head checks. Look for an earlier 'Failed to init gate service' warning for the cause.")
 		}
 		gateBuf = nil
 		gateSvc = nil
@@ -2784,7 +2975,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			return fmt.Errorf("--scan requires --db or --output")
 		}
 		if syncDbService == nil {
-			return scanOnlyCSV(src, dst)
+			return scanOnlyCSV(src, dst, config)
 		}
 		if err := syncDbService.StartJob(sync_db.JobInfo{
 			ID:        syncDbJobID,
@@ -2798,29 +2989,11 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		defer func() {
 			_ = syncDbService.Close()
 		}()
-		return scanOnly(src, dst)
-	}
-
-	// Fix-meta mode: only update Content-Type/metadata, no data copy. It must
-	// return before the normal sync pipeline starts producers/workers.
-	if config.FixMeta {
-		logger.Infof("Running fix-meta mode...")
-		if syncDbService != nil {
-			if err := syncDbService.StartJob(sync_db.JobInfo{
-				ID:        syncDbJobID,
-				SrcURL:    src.String(),
-				DstURL:    dst.String(),
-				StartTime: time.Now(),
-				Status:    sync_db.JobRunning,
-			}); err != nil {
-				return fmt.Errorf("failed to start fix-meta db job: %w", err)
-			}
-		}
-		return fixMetaOnly(src, dst, config)
+		return scanOnly(src, dst, config)
 	}
 
 	// Flatten mode: copy everything to the destination root by basename.
-	// Head-driven like fix-meta, so it also bypasses the listing merge join.
+	// Head-driven, so it also bypasses the listing merge join.
 	if config.Flatten {
 		logger.Infof("Running flatten mode...")
 		if syncDbService != nil {
@@ -3052,6 +3225,10 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		}
 	}
 
+	// abortErr 记录"提前失败"的原因（producer / manager 出错）。非 nil 时收尾必须把 job
+	// 记为 failed，并且不能删 checkpoint（下次可以续跑）。
+	var abortErr error
+
 	syncExitFunc := func() error {
 		if config.Manager == "" {
 			val := atomic.LoadInt64(&ignoreFiles)
@@ -3079,6 +3256,9 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			}
 			if failed != nil {
 				msg += fmt.Sprintf(", failed: %d", failed.Current())
+			}
+			if n := atomic.LoadInt64(&dstMissingCount); n > 0 {
+				msg += fmt.Sprintf(", dst-missing: %d", n)
 			}
 			if lost := total - handled.Current() - extra.Current(); lost > 0 {
 				msg += fmt.Sprintf(", lost: %d", lost)
@@ -3125,13 +3305,47 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			}
 
 			logger.Info(msg)
+			// gate 记录说成功过、但目标端对象已不存在：这批对象没有被自动补复制，
+			// 必须显式告警，否则只有明细表里一行 status='dst_missing' 能看出来。
+			if n := atomic.LoadInt64(&dstMissingCount); n > 0 {
+				logger.Warnf("%d object(s) were recorded as synced in the gate table but no longer exist on the destination; "+
+					"they were NOT copied back (the deletion may be intentional). "+
+					"Query the detail table for status='dst_missing' to review, and re-run with --force-update to restore them.", n)
+				// 全部对象都被判为"目标端不存在"时，更可能是源/目标 key 空间不一致，
+				// 而不是目标端真的被清空。典型原因：file:// 源 URL 少了尾斜杠——
+				// 此时源端 key 带前导 "/"，与目标端 key 永远对不上，第一层门卫
+				// 必然把每个对象都判为 dst-missing。不加这条提示会刷屏误导。
+				if total > 0 && n >= total {
+					logger.Warnf("ALL scanned objects were reported as dst-missing — this usually means the source and destination key spaces do not match "+
+						"(e.g. a file:// source URL without a trailing slash yields keys with a leading '/'). "+
+						"Verify that SRC and DST URLs both end with '/' (or neither), then re-run.")
+				}
+			}
+			// 第二层门卫跳过、且目标端大小与源不一致：这批对象源目内容已经分叉
+			// （目标端被外部改写）。跳过是设计意图，但必须让用户看得见——以前只有
+			// gate 表的 diff 列有记录，nohup 后台跑完只看到 skipped: N，完全看不出来。
+			if n := atomic.LoadInt64(&gateDiffSkipCount); n > 0 {
+				gateDiffSkipMu.Lock()
+				samples := append([]string(nil), gateDiffSkipSamples...)
+				gateDiffSkipMu.Unlock()
+				logger.Warnf("%d object(s) were skipped by the second-layer gate with a destination size that differs from the source "+
+					"(the destination was modified after the last sync and is protected by the gate). "+
+					"Query the gate table for diff=1 to review them, or re-run with --force-update to overwrite the destination with the source.", n)
+				if len(samples) > 0 {
+					logger.Warnf("First %d of them (key, src/dst size): %v", len(samples), samples)
+				}
+			}
 			// End db job (Close first to flush all records, then update stats)
 			if syncDbService != nil {
 				_ = syncDbService.Close()
 				jobStatus := sync_db.JobCompleted
-				if (failed != nil && failed.Current() > 0) || total > handled.Current()+extra.Current() {
-					// 存在失败对象或 lost 对象（已扫描但未被处理）时，
+				if abortErr != nil || (failed != nil && failed.Current() > 0) || total > handled.Current()+extra.Current() ||
+					atomic.LoadInt64(&dstMissingCount) > 0 {
+					// 存在失败对象、lost 对象（已扫描但未被处理），或 dst_missing 对象
+					// （gate 记录说同步过、但目标端已不存在且未自动补复制）时，
 					// job 标记为 failed，避免把未完成的迁移误判为成功。
+					// dst_missing 之前只让 job 记 completed、退出码 0，
+					// nohup + cron 按退出码判断的流水线完全感知不到。
 					jobStatus = sync_db.JobFailed
 				}
 				_ = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
@@ -3167,7 +3381,20 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 					return fmt.Errorf("failed to handle %d objects", n+total-handled.Current()-extra.Current())
 				}
 			}
-			if checkpointMgr != nil {
+			// dst_missing 同样要非零退出：目标端被外部删掉的对象没有被补复制，
+			// 迁移并没有真正完成。收尾告警只在有人读日志时才可见，
+			// 退出码是 nohup/编排系统唯一可靠的信号。
+			// 不自动补复制的设计不变（删除可能是业务主动的），仍需用户用 --force-update 决定。
+			if n := atomic.LoadInt64(&dstMissingCount); n > 0 {
+				if checkpointMgr != nil {
+					if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
+						logger.Warnf("Failed to save checkpoint after dst-missing: %v", e)
+					}
+				}
+				return fmt.Errorf("%d object(s) recorded as synced in the gate table no longer exist on the destination "+
+					"and were NOT copied back; re-run with --force-update to restore them", n)
+			}
+			if checkpointMgr != nil && abortErr == nil {
 				if e := checkpointMgr.DeleteCheckpoint(); e != nil {
 					logger.Warnf("Failed to delete checkpoint after completion: %v", e)
 				}
@@ -3208,6 +3435,21 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		return nil
 	}
 
+	// abortSync 在 producer / manager 提前失败时收尾。
+	// 直接 return 会跳过 syncExitFunc()：StartJob 建的那行 job 会永远停在 running，
+	// 异步明细队列里已写的记录也不会 flush，lost 对象也不会落库。
+	// 这里**不能** close(tasks)：producer 出错时它派生的 listing goroutine 可能还在往
+	// tasks 发送，向已关闭 channel 发送会 panic；worker 泄漏到进程退出即可
+	// （与 --max-failure 路径的处理方式一致）。
+	abortSync := func(cause error) error {
+		abortErr = cause
+		logger.Errorf("Aborting sync: %v", cause)
+		if exitErr := syncExitFunc(); exitErr != nil {
+			logger.Warnf("Failed to finalize the aborted run: %v", exitErr)
+		}
+		return cause
+	}
+
 	if !config.Dry {
 		failed = progress.AddCountSpinner("Failed objects")
 		if config.MaxFailure > 0 {
@@ -3221,6 +3463,20 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 						if failed.Current() >= config.MaxFailure {
 							logger.Infof("the maximum error limit of %d was reached, stop now", config.MaxFailure)
 							_ = syncExitFunc()
+							// os.Exit 不跑 defer：Sync() 里 flush gate buffer 的那个 defer 不会执行，
+							// 最后 ≤500 条 gate 记录会静默丢失，收尾的
+							// "Gate records: N saved, M dropped" 也一条都不会打。
+							// 这里显式刷一次，与正常收尾的语义对齐。
+							if gateBuf != nil {
+								if err := gateBuf.Close(); err != nil {
+									logger.Warnf("Failed to flush gate records: %v", err)
+								}
+								saved, dropped := gateBuf.Stats()
+								logger.Infof("Gate records: %d saved, %d dropped", saved, dropped)
+								if dropped > 0 {
+									logger.Warnf("Two-layer gate dropped %d record(s) because the DB write failed — those objects keep no gate record, so the next run re-checks them against the destination.", dropped)
+								}
+							}
 							os.Exit(1)
 						}
 					case <-failureDone:
@@ -3266,7 +3522,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		if len(config.Workers) > 0 {
 			addr, err := startManager(config, tasks, checkpointMgr)
 			if err != nil {
-				return err
+				return abortSync(err)
 			}
 			launchWorker(addr, config, &wg)
 		}
@@ -3288,7 +3544,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			err = startProducer(tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
 		}
 		if err != nil {
-			return err
+			return abortSync(err)
 		}
 		close(tasks)
 	} else {
@@ -3355,12 +3611,6 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		}()
 		delWg.Wait()
 	}
-	// Double check: second pass to catch objects added during first pass
-	if config.DoubleCheck && doubleCheckPass == 0 {
-		doubleCheckPass = 1
-		logger.Infof("Running double-check pass...")
-		_ = doubleCheckPass0(src, dst)
-	}
 	return syncExitFunc()
 }
 
@@ -3378,15 +3628,15 @@ func srcMetaOf(srcObj object.Object) object.ObjectMeta {
 }
 
 // headWithRetry heads key on the given storage for the Head-driven modes
-// (fix-meta, flatten, double-check), which lean on Head for every decision
+// (flatten, and the main copy path's getSrcMeta), which lean on Head for
+// every decision
 // while Head is the only operation without any retry: the s3 SDK retryer is
 // disabled (RetryMaxAttempts=1) and the data path retries via try(3) instead.
 // A not-found result is definitive and short-circuits without retrying, so the
 // common first-run path (most objects 404) pays no retry overhead; other
 // errors (throttling, timeouts) are retried via try and, once exhausted,
 // returned instead of being guessed as "not exists" -- treating them as
-// not-exists would make --ignore-existing overwrite existing objects, and in
-// fix-meta an unreadable source would be taken as "no metadata".
+// not-exists would make --ignore-existing overwrite existing objects.
 func headWithRetry(store object.ObjectStorage, key string) (obj object.Object, notExists bool, err error) {
 	err = try(3, func() error {
 		o, e := store.Head(ctx, key)
@@ -3402,7 +3652,7 @@ func headWithRetry(store object.ObjectStorage, key string) (obj object.Object, n
 	return
 }
 
-// recordModeObject 直接调用 RecordObject 写独立模式（fix-meta/flatten）明细，
+// recordModeObject 直接调用 RecordObject 写独立模式（flatten）与 gate 跳过明细，
 // 不经过 dbRecordStatusSet 白名单（与 scanOnly/scanSingle 一致，见
 // parseDbRecordStatus 注释），保证 --db 下全部结果落库。
 func recordModeObject(sourceKey, targetKey string, size int64, startTime time.Time, status sync_db.ObjectStatus, errMsg string) {
@@ -3438,170 +3688,6 @@ func claimLimit(config *Config) bool {
 	}
 }
 
-// fixMetaOnly rewrites Content-Type and user metadata on same-size destination
-// objects by re-uploading the data from the source with the source metadata.
-func fixMetaOnly(src, dst object.ObjectStorage, config *Config) error {
-	mp, ok := dst.(object.MetadataPutter)
-	if !ok {
-		return fmt.Errorf("fix-meta: destination %s does not support PutWithMeta", dst)
-	}
-	srcObjects, err := listAll(src, "", "", "", true, true)
-	if err != nil {
-		return err
-	}
-	rules := config.rules
-	if len(rules) == 0 && len(config.Exclude) > 0 {
-		rules = parseIncludeRules(os.Args)
-	}
-	var fixed, skipped, missing, errCount, handled int64
-	// listFailed tracks the nil sentinel that listAll sends when listing fails
-	// mid-way (pagination error after retries, or out-of-order keys); declared
-	// here so the EndJob defer below can see the final state.
-	var listFailed atomic.Bool
-	// aborted is set once --max-failure is reached; workers then drain the
-	// listing without processing so the listing goroutine is not left blocked.
-	var aborted atomic.Bool
-	startTime := time.Now()
-	defer func() {
-		if syncDbService != nil {
-			_ = syncDbService.Close()
-			jobStatus := sync_db.JobCompleted
-			if errCount > 0 || listFailed.Load() {
-				jobStatus = sync_db.JobFailed
-			}
-			_ = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
-				ID:             syncDbJobID,
-				Status:         jobStatus,
-				EndTime:        time.Now(),
-				TotalObjects:   handled,
-				CopiedObjects:  fixed,
-				SkippedObjects: skipped,
-				FailedObjects:  errCount,
-				DeletedObjects: missing,
-			})
-		}
-	}()
-	// fixOne 返回本次处理的状态与错误信息（用于 DB 明细）。
-	fixOne := func(obj object.Object) (sync_db.ObjectStatus, string) {
-		key := obj.Key()
-		dstObj, notExists, headErr := headWithRetry(dst, key)
-		if headErr != nil {
-			return sync_db.StatusFailed, fmt.Sprintf("head dst %s: %s", key, headErr)
-		}
-		if notExists {
-			return sync_db.StatusMissing, "not found on destination"
-		}
-		if dstObj.Size() != obj.Size() {
-			return sync_db.StatusDiffers, fmt.Sprintf("size differs: src %d, dst %d", obj.Size(), dstObj.Size())
-		}
-		// Head src only when dst exists with the same size, so that missing or
-		// size-mismatched objects cost no extra src request.
-		srcObj, srcGone, srcHeadErr := headWithRetry(src, key)
-		if srcHeadErr != nil {
-			// An unreadable source must not be taken as "no metadata": a re-put
-			// with a zero ObjectMeta strips the destination's user metadata and
-			// replaces its Content-Type with a guessed one.
-			return sync_db.StatusFailed, fmt.Sprintf("head src %s: %s", key, srcHeadErr)
-		}
-		if srcGone {
-			return sync_db.StatusFailed, fmt.Sprintf("source object %s is gone", key)
-		}
-		srcMeta := srcMetaOf(srcObj)
-		// Check if metadata differs
-		dstCT := dstObj.ContentType()
-		srcCT := srcMeta.ContentType
-		if dstCT == srcCT {
-			return sync_db.StatusMatches, ""
-		}
-		if srcCT == "" {
-			// A source that exposes no Content-Type (e.g. file://) can't tell
-			// what to write; re-putting would only drop dst's user metadata.
-			return sync_db.StatusFailed, "source object has no Content-Type to copy"
-		}
-		if config.Dry {
-			// stop before any Get/Put: a dry run must not touch the destination
-			logger.Infof("Dry-run: fix metadata of %s (ContentType %q -> %q)", key, dstCT, srcCT)
-			return sync_db.StatusMetaFixed, ""
-		}
-		// Re-put with explicit metadata. A self CopyObject is not reliable here:
-		// with MetadataDirectiveCopy it preserves the old metadata and can report
-		// success without changing Content-Type.
-		reader, getErr := src.Get(ctx, key, 0, obj.Size())
-		if getErr != nil {
-			return sync_db.StatusFailed, getErr.Error()
-		}
-		defer reader.Close()
-		if putErr := mp.PutWithMeta(ctx, key, reader, object.ObjectMeta{ContentType: srcCT, Metadata: srcMeta.Metadata}); putErr != nil {
-			return sync_db.StatusFailed, putErr.Error()
-		}
-		return sync_db.StatusMetaFixed, ""
-	}
-	threads := config.Threads
-	if threads <= 0 {
-		threads = 10
-	}
-	var wg sync.WaitGroup
-	for i := 0; i < threads; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for obj := range srcObjects {
-				if obj == nil {
-					listFailed.Store(true)
-					continue
-				}
-				if aborted.Load() {
-					continue
-				}
-				if !filterKey(obj, startTime, rules, config) {
-					continue
-				}
-				if !claimLimit(config) {
-					continue
-				}
-				objStart := time.Now()
-				status, errMsg := fixOne(obj)
-				switch status {
-				case sync_db.StatusMetaFixed:
-					atomic.AddInt64(&fixed, 1)
-				case sync_db.StatusMatches, sync_db.StatusDiffers:
-					atomic.AddInt64(&skipped, 1)
-				case sync_db.StatusMissing:
-					// not on destination is a scan-like outcome, not a failure:
-					// accounted separately so it neither fails the job nor the
-					// process (consistent with scanOnly's EndJob mapping).
-					atomic.AddInt64(&missing, 1)
-				default:
-					atomic.AddInt64(&errCount, 1)
-				}
-				recordModeObject(obj.Key(), obj.Key(), obj.Size(), objStart, status, errMsg)
-				if status == sync_db.StatusFailed && config.MaxFailure > 0 && atomic.LoadInt64(&errCount) >= config.MaxFailure {
-					aborted.Store(true)
-				}
-				if n := atomic.AddInt64(&handled, 1); n%1000 == 0 {
-					logger.Infof("Fix-meta progress: %d handled, %d fixed, %d skipped, %d missing, %d errors in %s",
-						n, atomic.LoadInt64(&fixed), atomic.LoadInt64(&skipped), atomic.LoadInt64(&missing), atomic.LoadInt64(&errCount), time.Since(startTime))
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	duration := time.Since(startTime)
-	logger.Infof("Fix-meta complete: handled %d, fixed %d, skipped %d, missing %d, errors %d in %s (%.1f obj/s)",
-		handled, fixed, skipped, missing, errCount, duration, float64(handled)/duration.Seconds())
-	if aborted.Load() {
-		return fmt.Errorf("fix-meta: aborted after %d failures (--max-failure=%d), %d objects handled",
-			atomic.LoadInt64(&errCount), config.MaxFailure, atomic.LoadInt64(&handled))
-	}
-	if errCount > 0 {
-		return fmt.Errorf("fix-meta: failed to handle %d objects", errCount)
-	}
-	if listFailed.Load() {
-		return fmt.Errorf("listing source failed, only %d objects were handled", atomic.LoadInt64(&handled))
-	}
-	return nil
-}
-
 // flattenSrcView presents a source ObjectStorage whose objects are addressed
 // by basename: Get/Head translate a flat key back to the original source key
 // recorded during listing, so copyData can copy original->flat with one key.
@@ -3635,10 +3721,7 @@ func flattenOnly(src, dst object.ObjectStorage, config *Config) error {
 	if err != nil {
 		return err
 	}
-	rules := config.rules
-	if len(rules) == 0 && len(config.Exclude) > 0 {
-		rules = parseIncludeRules(os.Args)
-	}
+	rules := modeRules(config)
 	view := &flattenSrcView{ObjectStorage: src, orig: &sync.Map{}}
 	var copied, skipped, errCount, handled int64
 	// listFailed tracks the nil sentinel that listAll sends when listing fails
@@ -3780,46 +3863,6 @@ func flattenOnly(src, dst object.ObjectStorage, config *Config) error {
 	if listFailed.Load() {
 		return fmt.Errorf("listing source failed, only %d objects were handled", atomic.LoadInt64(&handled))
 	}
-	return nil
-}
-
-func doubleCheckPass0(src, dst object.ObjectStorage) error {
-	srcObjects, err := listAll(src, "", "", "", true, true)
-	if err != nil {
-		return err
-	}
-	var dcCopied, dcSkipped int64
-	startTime := time.Now()
-	for obj := range srcObjects {
-		if obj == nil {
-			break
-		}
-		key := obj.Key()
-		dstObj, notExists, headErr := headWithRetry(dst, key)
-		if headErr != nil {
-			logger.Errorf("Double-check: failed to head %s: %s", key, headErr)
-		}
-		if headErr == nil && !notExists && dstObj.Size() == obj.Size() {
-			dcSkipped++
-			continue
-		}
-		_, err := copyData(src, dst, key, obj.Size(), obj.Mtime(), false, nil)
-		if err != nil {
-			logger.Errorf("Double-check: failed to copy %s: %v", key, err)
-		} else {
-			dcCopied++
-		}
-	}
-	if copied != nil {
-		copied.IncrInt64(dcCopied)
-	}
-	if copiedBytes != nil {
-		// bytes already updated by copyData, nothing extra needed
-	}
-	if skipped != nil {
-		skipped.IncrInt64(dcSkipped)
-	}
-	logger.Infof("Double-check complete: copied %d, skipped %d in %s", dcCopied, dcSkipped, time.Since(startTime))
 	return nil
 }
 

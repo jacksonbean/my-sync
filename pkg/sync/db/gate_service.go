@@ -2,10 +2,32 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
+
+// IsPrivilegeError 判断错误是否属于「DB 账号权限不足」。
+//
+// 覆盖 MySQL 的两类权限错误：
+//   - 1044 Access denied for user ... to database '...'（没有该库的 CREATE 等权限）
+//   - 1142 <CMD> command denied to user ...（没有建表/写入等命令权限）
+//
+// 这类错误说明 --db 传进来的账号没法建库建表，属于**配置问题**，
+// 调用方应当直接失败并提示用户修权限，而不是静默降级成"没有门卫也照跑"。
+func IsPrivilegeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var me *mysqldriver.MySQLError
+	if errors.As(err, &me) {
+		return me.Number == 1044 || me.Number == 1142
+	}
+	return false
+}
 
 // mysqlGateService 是 DbGateService 的 MySQL 实现，使用原生 database/sql。
 type mysqlGateService struct {
@@ -24,6 +46,12 @@ func NewMySQLGateService(db *sql.DB, table string) (DbGateService, error) {
 	if err := svc.checkSchema(); err != nil {
 		return nil, err
 	}
+	if err := svc.probeGateRead(); err != nil {
+		return nil, err
+	}
+	if err := svc.probeGateWrite(); err != nil {
+		return nil, err
+	}
 	return svc, nil
 }
 
@@ -37,10 +65,14 @@ func (s *mysqlGateService) Close() error {
 func (s *mysqlGateService) createTable() error {
 	// ecs-sync 风格的自增主键 + key_hash 唯一索引：
 	// 不对完整 key 建索引，兼容老版本 MySQL 767 字节的索引列上限（Error 1709）。
+	// `key` 用 TEXT 而不是 VARCHAR(768)：对象 key 上限是 1024 字节，超长 key 会让
+	// INSERT 报 Error 1406，而 gate 记录是按批写的，一条超长会连坐整批被丢弃
+	// （门卫对长 key 永久失效，每次都退回目标端 Head）。唯一索引在 key_hash 上，
+	// 所以 TEXT 不影响索引；老表需要 DROP 后重建才会生效。
 	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS `+"`%s`"+` (
 		id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		key_hash CHAR(32) NOT NULL,
-		`+"`key`"+` VARCHAR(768) NOT NULL,
+		`+"`key`"+` TEXT NOT NULL,
 		source_mtime DATETIME NOT NULL,
 		source_size BIGINT DEFAULT 0,
 		target_size BIGINT DEFAULT 0,
@@ -57,14 +89,20 @@ func (s *mysqlGateService) createTable() error {
 
 // checkSchema 检测旧 schema 的表（以 `key` 为主键、没有 key_hash 列）。
 // 不做自动迁移，提示手动 DROP 后由调用方回退到 no gate。
+//
+// 只读 information_schema 不足以判定：受限账号可能读不到元数据，
+// 那会把刚建好的新表误判成旧 schema。所以读不到时再直接查一次 key_hash 列，
+// 只有 MySQL 明确报 1054 Unknown column 才认定是旧 schema。
 func (s *mysqlGateService) checkSchema() error {
 	var col string
-	err := s.db.QueryRow(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
+	infoErr := s.db.QueryRow(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'key_hash'`, s.table).Scan(&col)
-	if err == sql.ErrNoRows {
-		return fmt.Errorf("gate table %s uses the old schema (primary key on `key`), please DROP TABLE `%s` and re-run", s.table, s.table)
+	if infoErr == nil {
+		return nil
 	}
-	return err
+	var keyHash string
+	probeErr := s.db.QueryRow(fmt.Sprintf("SELECT key_hash FROM `%s` LIMIT 1", s.table)).Scan(&keyHash)
+	return gateSchemaDecision(s.table, infoErr, probeErr)
 }
 
 func (s *mysqlGateService) GetRecord(key string) (*SyncRecordV2, error) {
@@ -200,9 +238,14 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// NewGateService 从 DSN 创建 DbGateService（MySQL 或 SQLite）。
+// NewGateService 从 DSN 创建 DbGateService（仅 MySQL）。
 // 独立创建数据库连接，不依赖现有的 AsyncDbService 连接。
-// dsn: 数据库连接字符串（如 mysql://user:pass@host:port/db）。
+//
+// gate 数据存放在专用库 dbGate（juicefs_gate）里，**由本函数自己创建**：
+// 用户既不需要预先建库，也不需要建表，--db URL 里的库名对 gate 不再有任何影响
+// （明细表仍然走 juicefs_sync / sync_jobs 那套硬编码库）。
+//
+// dsn: 数据库连接字符串（如 mysql://user:pass@host:port[/db]）。
 // table: gate 表名（由 ResolveGateTableName 生成）。
 func NewGateService(dsn string, table string) (DbGateService, error) {
 	cfg, err := ParseDbDSN(dsn)
@@ -212,7 +255,31 @@ func NewGateService(dsn string, table string) (DbGateService, error) {
 	if cfg.Driver != "mysql" {
 		return nil, fmt.Errorf("unsupported gate db driver: %s", cfg.Driver)
 	}
-	dbDSN := fmt.Sprintf("%s:%s@tcp(%s)/%s?charset=utf8mb4&parseTime=True&loc=Local&interpolateParams=true", cfg.User, cfg.Pass, cfg.Host, cfg.DBName)
+	params := mysqlConnParams
+
+	// 第一步：连到服务器（不带库名），确保 gate 专用库可用。
+	// 不能直接连库名——库不存在时 Ping 就会失败，用户就得先手工建库。
+	// 账号没有 CREATE DATABASE 权限时不再直接失败：只要 juicefs_gate 已经存在
+	// 且当前账号连得上，就打一条 WARNING 继续跑（见 ensureDatabase）。
+	serverDSN := fmt.Sprintf("%s:%s@tcp(%s)/?%s", cfg.User, cfg.Pass, cfg.Host, params)
+	dbDSN := fmt.Sprintf("%s:%s@tcp(%s)/%s?%s", cfg.User, cfg.Pass, cfg.Host, dbGate, params)
+	srv, err := sql.Open("mysql", serverDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open gate db server: %w", err)
+	}
+	if err := srv.Ping(); err != nil {
+		srv.Close()
+		return nil, fmt.Errorf("ping gate db server: %w", err)
+	}
+	if err := ensureDatabaseOnServer(srv, dbGate, dbDSN); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	if err := srv.Close(); err != nil {
+		return nil, fmt.Errorf("close gate db server conn: %w", err)
+	}
+
+	// 第二步：连到 gate 专用库，建表并校验 schema。
 	db, err := sql.Open("mysql", dbDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open gate db: %w", err)

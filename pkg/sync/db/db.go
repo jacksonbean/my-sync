@@ -26,7 +26,10 @@ const (
 	StatusMatches   ObjectStatus = "matches"    // scan: identical on both sides
 	StatusExtra     ObjectStatus = "extra"      // scan: on destination but not source
 	StatusLost      ObjectStatus = "lost"       // sync: scanned but not handled when run ended (e.g. --max-failure abort)
-	StatusMetaFixed ObjectStatus = "meta_fixed" // fix-meta: ContentType/metadata rewritten on destination
+	// StatusDstMissing: gate 表记录上次已同步成功，但目标端对象已不存在（被外部删除）。
+	// 第一层门卫不会自动补复制——目标端的删除可能是业务上主动的，复制回来等于复活
+	// 已删除的数据——只记录下来让用户自行决定是否补（--force-update）。
+	StatusDstMissing ObjectStatus = "dst_missing"
 )
 
 // JobStatus is the overall sync job status.

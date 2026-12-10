@@ -17,7 +17,13 @@ const (
 	dbScanData       = "scan_sync"
 	dbSingleScanJobs = "single_scan_jobs"
 	dbSingleScan     = "single_scan"
+	// dbGate 是双层门卫专用的库。gate 表由程序自己创建在这个库里，
+	// 用户不需要预先建库建表，也不依赖 --db URL 里的库名。
+	dbGate = "juicefs_gate"
 )
+
+// GateDatabase 返回双层门卫使用的库名。gate 表都建在这个库里。
+func GateDatabase() string { return dbGate }
 
 // mysqlService implements DbService backed by MySQL with separate databases for jobs and data.
 type mysqlService struct {
@@ -33,7 +39,7 @@ type mysqlService struct {
 
 // NewMySQLService creates a new MySQL-backed DbService.
 func NewMySQLService(cfg *DbConfig, isScan, isSingleScan bool) (DbService, error) {
-	dsn := fmt.Sprintf("%s:%s@tcp(%s)/?charset=utf8mb4&parseTime=True&loc=Local&interpolateParams=true", cfg.User, cfg.Pass, cfg.Host)
+	dsn := fmt.Sprintf("%s:%s@tcp(%s)/?%s", cfg.User, cfg.Pass, cfg.Host, mysqlConnParams)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
@@ -64,8 +70,11 @@ func (s *mysqlService) createDatabases() error {
 			continue
 		}
 		seen[name] = true
-		if _, err := s.db.Exec(fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", name)); err != nil {
-			return fmt.Errorf("create database %s: %w", name, err)
+		// 账号没有建库权限时，只要库已存在且当前账号连得上就继续，并打一条 WARNING；
+		// 库不存在或账号无权访问才失败（见 ensureDatabase）。
+		probeDSN := fmt.Sprintf("%s:%s@tcp(%s)/%s?%s", s.user, s.pass, s.host, name, mysqlConnParams)
+		if err := ensureDatabaseOnServer(s.db, name, probeDSN); err != nil {
+			return err
 		}
 	}
 	return nil

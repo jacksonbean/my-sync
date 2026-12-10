@@ -220,20 +220,13 @@ func syncActionFlags() []cli.Flag {
 			Usage: "scan a single bucket and record object metadata to --db via ListObjects only (no Head calls)",
 		},
 		&cli.BoolFlag{
-			Name:  "double-check",
-			Usage: "run a second pass after sync to catch objects added during migration",
-		},
-		&cli.BoolFlag{
-			Name:  "fix-meta",
-			Usage: "fix Content-Type and metadata on destination without re-copying data (same-size objects only)",
-		},
-		&cli.BoolFlag{
 			Name:  "flatten",
 			Usage: "put all objects at the root of destination using their basename, ignoring source directory structure (conflicting basenames are reported as failed)",
 		},
 		&cli.StringFlag{
-			Name:  "gate-table",
-			Usage: "custom table name for two-layer gate sync records (default: auto-generated from src and dst hash). Use this to share gate records across sync runs or multiple workers.",
+			Name:  "gate",
+			Usage: "two-layer gate mode: auto (default: enable whenever --db is set, fall back to no gate with a warning if it cannot be initialized), on (require the gate; fail the run if it cannot be initialized), off (never use the gate, keep --db detail records only)",
+			Value: "auto",
 		},
 		&cli.StringFlag{
 			Name:  "output",
@@ -616,20 +609,22 @@ func doSync(c *cli.Context) error {
 		// partial conflict map, missing conflicts. --start/--end,
 		// --checkpoint-file/--enable-checkpoint and --files-from are silently
 		// ignored by flatten, so reject them.
-		for _, f := range []string{"delete-dst", "delete-src", "delete-src-after", "check-all", "check-new", "scan", "scan-single", "double-check", "fix-meta", "dirs", "worker", "manager", "start", "end", "checkpoint-file", "enable-checkpoint", "files-from"} {
+		for _, f := range []string{"delete-dst", "delete-src", "delete-src-after", "check-all", "check-new", "scan", "scan-single", "dirs", "worker", "manager", "start", "end", "checkpoint-file", "enable-checkpoint", "files-from"} {
 			if c.IsSet(f) {
 				return fmt.Errorf("--flatten cannot be used with --%s", f)
 			}
 		}
 	}
-	if c.Bool("fix-meta") {
-		// Fix-meta is a standalone Head-driven mode; checkpoint and file-list
-		// inputs are silently ignored by it, so reject them.
-		for _, f := range []string{"enable-checkpoint", "checkpoint-file", "files-from"} {
-			if c.IsSet(f) {
-				return fmt.Errorf("--fix-meta cannot be used with --%s", f)
-			}
-		}
+	if c.Bool("dry") && (c.IsSet("db") || config.DbDSN != "") {
+		// --dry 承诺"不写任何东西"，但 --db 会让程序写两类持久化状态：
+		//   1. 两层 gate 的 gate 表 —— producer 侧的 RecordSkip 不受 worker 的 Dry 分支保护，
+		//      会把 status=success 的记录改写成 skipped，下一轮 firstGate 因 status != success
+		//      永久放行第二层，第一层快速路径对这些对象不可恢复地失效；
+		//   2. 明细表的 job 行与对象明细。
+		// 与其给每条写路径补 Dry 守卫，不如直接禁止这个组合：dry-run 的价值是预览，
+		// 预览结果本来就该只出现在终端/CSV 里。
+		return fmt.Errorf("--dry cannot be used with --db: a dry run must not write to the database " +
+			"(it would rewrite gate records and job rows); drop --db, or drop --dry to run for real")
 	}
 	switch config.Style {
 	case "path":
