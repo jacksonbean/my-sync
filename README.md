@@ -122,7 +122,7 @@ flowchart TD
 
     G1{"第一层 gate 启用 ?<br/>gateSvc != nil<br/>且非 --force-update<br/>且非 --ignore-existing"}
     G1 -- "否" --> CMP
-    G1 -- "是" --> G1B{"firstGate<br/>status=success 且 src.mtime 未变 ?"}
+    G1 -- "是" --> G1B{"firstGate<br/>status=success/src_updated<br/>且 src.mtime 未变 ?"}
     G1B -- "是 且 src.size 也未变 且 dst 仍存在" --> SKIP1["skipIt<br/>消费 dst 游标，零 dst Head 调用"]
     G1B -- "是 且 src.size 也未变 但 dst 已不存在" --> DM["记 dst_missing<br/>（绕过 --db-record-status 白名单）<br/>不自动补复制<br/>收尾告警 + 建议 --force-update"]
     G1B -- "是 但 src.size 变了" --> SU["GateSrcUpdated：记 src_updated<br/>（gate 表 + 明细表，绕过白名单）<br/>不复制（dst 可能已被应用改写）<br/>收尾告警 + 退出码非 0"]
@@ -1303,6 +1303,10 @@ size 变回去 / mtime 变了）。
 - **需要强制以源为准覆盖目标**：使用 `--force-update`，或清理对应 gate 表后重跑。
 - **只想盘点单个桶**：用 `--scan-single`；**想做源目对比审计**：用 `--scan`。
 - **跨多次增量同步 / 多 worker 共享 gate 状态**：不需要任何额外参数——同一对 src/dst 的表名是固定的。
+- **源端可能被保留 mtime 的方式覆盖**（`cp -p` / `rsync -t` / `touch -r` / tar 解压）：跑完看到
+  `src-updated: N` 且退出码非 0 时，先查 gate 表 `status='src_updated'` 拿到 key 清单，
+  **确认目标端确实是旧副本**（而不是应用已经写进去的新数据）后，再用
+  `--files-from <清单> --force-update` 补。不要直接全量 `--force-update`——那会覆盖应用写进目标端的数据。
 - **大对象 server-side copy**：`doCopyRange` 会按 range 内 part 并发上传，生产上建议
   结合 `--threads`、带宽限制和对象存储限流观察压力。
 
@@ -1336,6 +1340,12 @@ size 变回去 / mtime 变了）。
   库一旦被删掉就必须先手工建库或补授权，程序不会替它建（会直接报错）。
 - 被第二层 gate 跳过的对象（status=skipped）在后续增量中每轮都会重新走第二层裁决
   并重写 gate 记录（当前设计如此；`--ignore-existing` 模式不经过 gate，不受此影响）。
+- **mtime 与 size 都未变时无法发现内容变化**：同长度的原地改写（改了内容但大小和 mtime 都没动）
+  在 listing 层面没有任何信号，第一层会直接跳过、不发任何目标端 API 调用。
+  收尾会打印快速路径跳过的对象数提醒，但**不会逐条列出**（那等于列出全部已同步对象）。
+  需要内容校验时用 `--check-all`。
+  该盲区只对文件系统族源端成立（`file` / `cifs` / `nfs` / `gluster` / `hdfs` / `sftp`）；
+  对象存储族覆盖写必然刷新 `LastModified`，「mtime 一致 ⟹ 内容没变」。
 
 ## 编译与测试
 
@@ -1438,6 +1448,17 @@ cp juicefs README.md "dist/$NAME/"
   `recordModeObject`（flatten 与 gate 的 `dst_missing`）、`claimLimit`、`modeRules`、`srcMetaOf`；
   共享测试替身（`metaMemStore` / `flakyHeadStore` / `failingListStore` / `errPutStore` /
   `TestHeadWithRetry`）从 `fix_meta_test.go` 搬到 `meta_helpers_test.go`。
+
+- **第一层 gate 纳入 size 判定，新增 `src_updated`**：源端内容被保留 mtime 的方式覆盖过时
+  （`cp -p` / `rsync -t` / `touch -r` / tar 解压 / 原地改写），第一层以前只比 mtime →
+  直接 `GateSkip`，连目标端 Head 都不发，源目不一致完全静默。现在 mtime 未变但 size 变了
+  判 `GateSrcUpdated`：**不复制**（目标端可能已被应用改写，自动覆盖一旦判错就是静默毁数据），
+  只写 gate 表 `status='src_updated'` + 明细表（绕过 `--db-record-status` 白名单），
+  job 记 `failed`、**退出码非 0**；由用户用 `--files-from` + `--force-update` 决定是否补。
+  size 来自同一个 listing，**不增加任何 API 调用**。
+  记录故意保持上次成功同步的 `source_mtime`/`source_size`，让告警持续到问题被解决——
+  改写成当前值的话下一轮会判 `GateSkip`，这批 key 就被静默遗忘了。
+  残留盲区（mtime 与 size 都未变）见 [已知限制](#已知限制)。
 
 ### 历史修复摘记（2026-06 审查）
 
