@@ -681,42 +681,234 @@ flowchart TD
 
 ## MySQL 数据表详解
 
-三种运行模式对应三组独立数据库（每组含 job 表 + 对象明细表），外加一个 gate 专用库：
+`--db` 打开后会写 **7 个库**（库名是代码里的硬编码常量，**`--db` URL 里的库名不生效**），
+分三类用途：job 汇总、对象明细、gate 账本。
 
-| 模式 | job 表 | 明细表 |
-|------|--------|--------|
-| 正常同步 | `sync_jobs.sync_jobs` | `juicefs_sync.objects_<job_id>` |
-| `--scan` | `scan_jobs.sync_jobs` | `scan_sync.objects_<job_id>` |
-| `--scan-single` | `single_scan_jobs.sync_jobs` | `single_scan.scan_<job_id>` |
-| 两层 gate（所有模式共用） | — | `juicefs_gate.sync_records_v2_<hash>`（程序自建） |
+| 库 | 表 | 谁用 | 生命周期 |
+|----|----|------|----------|
+| `sync_jobs` | `sync_jobs` | 正常同步 / `--flatten` | 每库一张表，每行一次运行 |
+| `juicefs_sync` | `objects_<job_id>` | 同上 | **每次运行新建一张表** |
+| `scan_jobs` | `sync_jobs` | `--scan` | 每库一张表 |
+| `scan_sync` | `objects_<job_id>` | `--scan` | 每次运行新建 |
+| `single_scan_jobs` | `sync_jobs` | `--scan-single` | 每库一张表 |
+| `single_scan` | `scan_<job_id>` | `--scan-single` | 每次运行新建（简化 schema） |
+| `juicefs_gate` | `sync_records_v2_<hash>` | **两层 gate，所有模式共用** | 跨运行复用（UPSERT 每 key 一行） |
 
-`juicefs_gate` 由程序自己 `CREATE DATABASE IF NOT EXISTS` 建出来，用户不需要预先建库建表；
-账号没有建库权限时，只要这个库已存在且账号能访问，程序就打 WARNING 继续跑（见下一节）。
+所有库和表都由程序 `CREATE ... IF NOT EXISTS` 自己建，用户不需要预先建库建表。
+`juicefs_gate` 尤其如此：账号没有建库权限时，只要这个库已存在且账号能访问，程序就打
+WARNING 继续跑（见 [gate 权限语义与验证](#gate-权限语义与验证)）。
 
-`--flatten` 加 `--db` 时使用**正常同步**的 job 表与明细表：
-flatten 的复制/跳过/失败分别计入 `copied_objects` / `skipped_objects` / `failed_objects`。
+### 表结构
 
-- job ID 形如 `<dst_bucket>_<微秒级时间戳>`，超长 bucket/path 会做哈希截断，
-  避免同分钟冲突或 MySQL 表名超长（64 字符限制）。
+#### 1. `<jobs_db>.sync_jobs` —— 每次运行一行
+
+```sql
+CREATE TABLE IF NOT EXISTS `<jobs_db>`.`sync_jobs` (
+  id              VARCHAR(128) PRIMARY KEY,
+  src_url         TEXT NOT NULL,
+  dst_url         TEXT NOT NULL,
+  start_time      DATETIME,
+  end_time        DATETIME,
+  total_objects   BIGINT DEFAULT 0,
+  copied_objects  BIGINT DEFAULT 0,
+  skipped_objects BIGINT DEFAULT 0,
+  failed_objects  BIGINT DEFAULT 0,
+  deleted_objects BIGINT DEFAULT 0,
+  total_bytes     BIGINT DEFAULT 0,
+  status          VARCHAR(16) DEFAULT 'running'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+```
+
+| 列 | 说明 |
+|----|------|
+| `id` | job ID，形如 `<目标名>_<时间戳>`，见下方命名规则 |
+| `src_url` / `dst_url` | 源/目标 URL，由存储后端的 `String()` 生成。多数后端只含 host/bucket；`cifs` / `nfs` / `sftp` 会带**用户名**（不含密码） |
+| `start_time` / `end_time` | 运行起止；`end_time` 为零值时存 `NULL` 而不是 `0001-01-01` |
+| `total_objects` 等 6 个计数 | 汇总计数，**运行中每 10 秒原位更新一次**（只改计数，不动 `status`/`end_time`） |
+| `status` | `running` / `completed` / `failed` |
+
+> `failed` 的判定：出现失败对象、lost 对象、`dst_missing` 或 `src_updated` 任一情况即记 `failed`。
+
+#### 2. `<data_db>.objects_<job_id>` —— 每次运行一张表
+
+正常同步、`--flatten`、`--scan` 三种模式共用这张结构（只是落在不同库）：
+
+```sql
+CREATE TABLE IF NOT EXISTS `<data_db>`.`objects_<job_id>` (
+  id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+  source_key    VARCHAR(2048) NOT NULL,
+  target_key    VARCHAR(2048),
+  size          BIGINT DEFAULT 0,
+  storage_class VARCHAR(64),
+  status        VARCHAR(16) NOT NULL,
+  error_msg     TEXT,
+  source_mtime  DATETIME,
+  target_mtime  DATETIME,
+  start_time    DATETIME,
+  end_time      DATETIME,
+  INDEX idx_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+```
+
+**不是每种模式都写每一列**——`storage_class` / `source_mtime` / `target_mtime` 只有 scan 系列会填：
+
+| 列 | 正常同步 / `--flatten` | `--scan` | `--scan-single` |
+|----|:---:|:---:|:---:|
+| `source_key` | ✅ | ✅（目标端多余的行留空） | ✅ |
+| `target_key` | ✅ | ✅ | — 表里没这列 |
+| `size` | ✅ | ✅ | ✅ |
+| `storage_class` | — | — | ✅ |
+| `status` | ✅ | ✅ | — 表里没这列 |
+| `error_msg` | ✅（失败原因 / `dst_missing` / `src_updated` 说明） | — | — |
+| `source_mtime` | — | ✅ | ✅ |
+| `target_mtime` | — | ✅ | — |
+| `start_time` / `end_time` | ✅ | ✅ | — |
+
+所以**正常同步的明细表里 `source_mtime` / `target_mtime` 恒为 NULL**——想查某个 key 的
+mtime 变化得去 gate 表（`source_mtime`）。
+
+#### 3. `<single_scan_db>.scan_<job_id>` —— 单桶盘点（简化 schema）
+
+`--scan-single` 只 List 源桶、零 Head，所以表结构也最简：
+
+```sql
+CREATE TABLE IF NOT EXISTS `<data_db>`.`scan_<job_id>` (
+  id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+  source_key    VARCHAR(2048) NOT NULL,
+  size          BIGINT DEFAULT 0,
+  storage_class VARCHAR(64),
+  source_mtime  DATETIME
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4
+```
+
+没有 `status` / `target_key` / `error_msg` / 时间戳——`RecordObject` 对单桶模式走**单独的
+INSERT 语句**，只写上面 4 列。
+
+#### 4. `juicefs_gate.sync_records_v2_<hash>` —— gate 账本
+
+```sql
+CREATE TABLE IF NOT EXISTS `sync_records_v2_<hash>` (
+  id           BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  key_hash     CHAR(32) NOT NULL,
+  `key`        TEXT NOT NULL,
+  source_mtime DATETIME NOT NULL,
+  source_size  BIGINT DEFAULT 0,
+  target_size  BIGINT DEFAULT 0,
+  diff         BOOLEAN DEFAULT FALSE,
+  status       VARCHAR(16) NOT NULL,
+  error_msg    TEXT,
+  updated_at   DATETIME NOT NULL,
+  UNIQUE KEY uk_key_hash (key_hash),
+  INDEX idx_gate (status, source_mtime)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+```
+
+| 列 | 说明 |
+|----|------|
+| `key_hash` | `key` 的 MD5 hex（定长 32 字节），**唯一索引建在它上面**，查询与 UPSERT 去重都靠它 |
+| `key` | 对象原始 key（上限 1024 字节，所以用 `TEXT`） |
+| `source_mtime` / `source_size` | **上次成功同步时**源端的 mtime / size——第一层 gate 的比对基线 |
+| `target_size` | 最近一次发现目标端存在时的大小（诊断字段）。注意**成功记录里恒为 0** |
+| `diff` | 源目大小不一致（仅 `status='skipped'` / `'src_updated'` 时有意义） |
+| `status` | `success` / `failed` / `skipped` / `src_updated`，见下方取值速查 |
+| `error_msg` | 失败原因；`src_updated` 时记录「源端大小 X → Y」 |
+| `updated_at` | 本行最后写入时间 |
+
+> `source_mtime` 是 `DATETIME`（**不保留毫秒**，为兼容老 MySQL）。所以第一层比对时会把对象
+> mtime 截断到秒——否则亚秒级 mtime（如本地文件系统）永远判为「变新」，第一层永不命中。
+
+### 命名规则
+
+| 名字 | 规则 |
+|------|------|
+| job ID | `<目标名>_<YYYYMMDDHHMMSS><微秒6位>`。目标名取 dst URL 的 host 首段 + path（`/`→`_`），非 `[A-Za-z0-9_]` 字符统一转 `_`；**超过 32 字符时截断成 `<前16位>_<dstURL的md5前8位>`**，因为 MySQL 表名上限 64 字符而 `StartJob` 还要加 `objects_` 前缀 |
+| 明细表名 | `objects_<job_id>`，job ID 里的 `-` / `.` 转 `_` |
+| 单桶表名 | `scan_<job_id>`，同上 |
+| gate 表名 | `sync_records_v2_<md5(src.String() + "|" + dst.String())[:8]>`——**只由 src/dst 决定，恒定不变**，所以同一对源目多次运行复用同一张表 |
+
+gate 表名可以提前算出来：
+
+```bash
+printf '%s' "minio://127.0.0.1:9100/srcbucket/|minio://127.0.0.1:9200/dstbucket/" | md5 -q | cut -c1-8
+```
+
+### 为什么 gate 表这样设计
+
+- **`key_hash` 唯一索引而不是直接给 `key` 建索引**：老版本 MySQL（InnoDB 行格式
+  REDUNDANT/COMPACT，如 MySQL ≤5.6 / MariaDB ≤10.1）索引列上限 767 字节，utf8mb4 的
+  `VARCHAR(768)` 做索引需要 3072 字节，会报 **Error 1709**。`key_hash` 是定长 32 字节的
+  MD5 hex，任何版本都能建唯一索引，同时承担两个职责：① 按 key 快速查询 ② `ON DUPLICATE
+  KEY UPDATE` 的去重触发。
+- **`key` 用 `TEXT` 而不是 `VARCHAR(768)`**：对象 key 上限是 1024 字节，超长 key 会让 INSERT
+  报 **Error 1406**，而 gate 记录是**按批写**的——一条超长会连坐整批被丢弃，导致门卫对长 key
+  永久失效、每次都退回目标端 Head。唯一索引在 `key_hash` 上，所以 `TEXT` 不影响索引。
+  **老表需要手动 `DROP TABLE` 后重建才会生效**。
+- **`idx_gate (status, source_mtime)`**：第一层的批量预取按 key_hash 查，这个索引主要服务于
+  人工排查（`WHERE status='src_updated'` 之类）。
+
+### status 取值速查
+
+| 表 | 取值 | 含义 |
+|----|------|------|
+| `sync_jobs.status` | `running` | 运行中（计数每 10 秒更新） |
+| | `completed` | 正常结束 |
+| | `failed` | 有失败 / lost / `dst_missing` / `src_updated` 对象 |
+| `objects_*.status` | `copied` / `skipped` / `failed` / `deleted` | 正常同步与 flatten 的结果 |
+| | `dst_missing` | gate 说同步过，但目标端对象已不存在（**不自动补复制**） |
+| | `src_updated` | 源端 mtime 未变但 size 变了（**不复制**） |
+| | `lost` | 已扫描但运行结束时没被处理（如 `--max-failure` 中止） |
+| | `missing` / `differs` / `matches` / `extra` | `--scan` 的四种对比结果 |
+| `sync_records_v2_*.status` | `success` | 上次同步成功，第一层的比对基线 |
+| | `failed` | 上次失败，带 `error_msg` |
+| | `skipped` | 被第二层保护跳过；`diff=1` 表示源目大小已分叉 |
+| | `src_updated` | 源端变了但没复制；**故意保持旧的 `source_mtime`/`source_size`** 让告警持续 |
+
+> `firstGate` 只把 `success` / `src_updated` 当作「有有效基线」继续走 mtime+size 比对，
+> 其余状态一律放行第二层。`src_updated` 必须留在白名单里——否则这些对象每轮运行都发一次
+> 目标端 Head，第一层快速路径对它们永久失效，且第二层会把状态改写成 `skipped`、语义丢失。
+
+### 常用查询
+
+```sql
+-- 本次运行的整体进度（运行中也能查）
+SELECT total_objects, copied_objects, skipped_objects, failed_objects
+FROM sync_jobs.sync_jobs WHERE id = '<job_id>';
+
+-- 源端已更新但没同步的 key（确认目标端是旧副本后，用 --files-from + --force-update 补）
+SELECT `key`, source_size, error_msg, updated_at
+FROM juicefs_gate.sync_records_v2_<hash> WHERE status = 'src_updated';
+
+-- 源目已分叉（目标端被应用改写，被第二层保护跳过）
+SELECT `key`, source_size, target_size FROM juicefs_gate.sync_records_v2_<hash>
+WHERE status = 'skipped' AND diff = 1;
+
+-- 目标端被外部删除、没自动补复制的 key
+SELECT source_key, error_msg FROM juicefs_sync.objects_<job_id>
+WHERE status = 'dst_missing';
+
+-- 最近几次运行
+SELECT id, status, total_objects, copied_objects, skipped_objects, failed_objects
+FROM sync_jobs.sync_jobs ORDER BY id DESC LIMIT 10;
+```
+
+> `sync_jobs.start_time` 只有秒精度，同秒两次运行按它排序会撞——**按 `id` 排序**取最后一条。
+
+### 注意事项
+
+- `--flatten` 加 `--db` 时使用**正常同步**的 job 表与明细表：flatten 的复制/跳过/失败分别计入
+  `copied_objects` / `skipped_objects` / `failed_objects`。
 - `StartJob` 失败会**直接返回错误**，不会继续跑然后静默丢明细。
-- **运行中可查实时进度**：同步期间每 10 秒会把当前扫描/复制/跳过/失败计数原位更新到
-  `sync_jobs.sync_jobs` 汇总行（只改计数，不动 status/end_time），后台运行（nohup）时
-  可随时 `SELECT total_objects, copied_objects, skipped_objects FROM sync_jobs.sync_jobs WHERE id='<job_id>'`；
-  结束时的 `EndJob` 会写最终值。
 - 明细表默认只写入 `copied` 和 `failed` 两种状态，`skipped` 不写入，可显著降低
   `--ignore-existing` 场景下的 MySQL 压力；`--db-record-status` 可调整
   （如 `--db-record-status=copied,skipped,failed,deleted` 恢复旧行为）。
-  该参数只作用于正常同步路径；scan/scan-single、flatten 模式始终全量落库
-  （scan 的 missing/differs/matches/extra、flatten 的 copied/skipped），不受过滤。
-  **例外**：`dst_missing` 与 `src_updated` 始终绕过白名单落库。
-- gate 表 `status` 列取值：`success`（上次同步成功）、`failed`（带 `error_msg`）、
-  `skipped`（被第二层保护跳过，`diff=1` 表示源目大小已分叉）、
-  `src_updated`（源端 mtime 未变但 size 变了，未复制）。`firstGate` 只把
-  `success` / `src_updated` 当作「有有效基线」继续走 mtime+size 比对，
-  其余状态一律放行第二层。
-- gate 表与 job 表的区别：gate 表跨运行复用（UPSERT 每 key 一行），job 明细表每次运行新建。
-- gate 表不自动清理；对象明细写入走 `AsyncDbService`（非阻塞 channel + 批量事务 INSERT，
+  该参数只作用于正常同步路径；scan/scan-single、flatten 模式始终全量落库，不受过滤。
+  **例外**：`dst_missing` 与 `src_updated` 始终绕过白名单落库——这两个状态默认不在白名单里，
+  而它们恰恰是用户最需要能查出来的。
+- gate 表与 job 表的区别：gate 表**跨运行复用**（UPSERT 每 key 一行），job 明细表**每次运行新建**。
+- gate 表**不自动清理**；对象明细写入走 `AsyncDbService`（非阻塞 channel + 批量事务 INSERT，
   每 2000 条一批、500 条一个 Exec，flush 失败保留 batch 重试、3 次失败丢弃并告警）。
+- 明细表也是**不自动清理**的——每次运行一张新表，迁移几十轮后会累积大量 `objects_*` 表，
+  需要自行归档或删除。
 
 ## gate 权限语义与验证
 
