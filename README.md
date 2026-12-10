@@ -624,6 +624,32 @@ flatten 的复制/跳过/失败分别计入 `copied_objects` / `skipped_objects`
 | MySQL | `127.0.0.1:3310` | 独立实例（root 免密），与生产实例无关 |
 | 二进制 | `./juicefs`、`./juicefs-negctl` | 后者是负向对照：把 `RecordSuccess` 调用点改成 `if gateBuf != nil && false`，用于验证「门卫启用但一条没写」的告警 |
 
+#### 负向对照二进制怎么造（第 8 条要用）
+
+`juicefs-negctl` 是构建产物、**不进 git**，用之前现编。正常二进制永远触发不了
+`Two-layer gate was active but wrote no records …` 这条告警，只能靠故意改坏的版本验证：
+
+```bash
+cp pkg/sync/sync.go /tmp/sync.go.bak2
+python3 - <<'EOF'
+p='pkg/sync/sync.go'; s=open(p).read()
+old = """				if gateBuf != nil {
+					RecordSuccess(gateBuf, obj, 0)
+				}"""
+new = """				if gateBuf != nil && false { // NEGATIVE CONTROL: gate records suppressed
+					RecordSuccess(gateBuf, obj, 0)
+				}"""
+assert s.count(old) == 1, "锚点不唯一，源码可能已变动"
+open(p,'w').write(s.replace(old,new))
+EOF
+go build -o juicefs-negctl .
+cp /tmp/sync.go.bak2 pkg/sync/sync.go      # 必须立刻还原源码
+diff -q /tmp/sync.go.bak2 pkg/sync/sync.go  # 确认逐字节还原，无输出即一致
+```
+
+`assert` 失败说明锚点已不唯一（源码改过），**不要**强行编 —— 先看当前 `RecordSuccess` 调用点。
+编完务必还原源码并用 `diff -q` 确认，否则会把改坏的 `sync.go` 一起提交。
+
 ### 前置准备
 
 > gate 表名**不可指定**（`--gate-table` 已删除），恒为
