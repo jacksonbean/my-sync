@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -17,15 +18,15 @@ var logger = utils.GetLogger("juicefs")
 type ObjectStatus string
 
 const (
-	StatusCopied    ObjectStatus = "copied"
-	StatusSkipped   ObjectStatus = "skipped"
-	StatusFailed    ObjectStatus = "failed"
-	StatusDeleted   ObjectStatus = "deleted"
-	StatusMissing   ObjectStatus = "missing"    // scan: not on destination
-	StatusDiffers   ObjectStatus = "differs"    // scan: size differs
-	StatusMatches   ObjectStatus = "matches"    // scan: identical on both sides
-	StatusExtra     ObjectStatus = "extra"      // scan: on destination but not source
-	StatusLost      ObjectStatus = "lost"       // sync: scanned but not handled when run ended (e.g. --max-failure abort)
+	StatusCopied  ObjectStatus = "copied"
+	StatusSkipped ObjectStatus = "skipped"
+	StatusFailed  ObjectStatus = "failed"
+	StatusDeleted ObjectStatus = "deleted"
+	StatusMissing ObjectStatus = "missing" // scan: not on destination
+	StatusDiffers ObjectStatus = "differs" // scan: size differs
+	StatusMatches ObjectStatus = "matches" // scan: identical on both sides
+	StatusExtra   ObjectStatus = "extra"   // scan: on destination but not source
+	StatusLost    ObjectStatus = "lost"    // sync: scanned but not handled when run ended (e.g. --max-failure abort)
 	// StatusDstMissing: gate 表记录上次已同步成功，但目标端对象已不存在（被外部删除）。
 	// 第一层门卫不会自动补复制——目标端的删除可能是业务上主动的，复制回来等于复活
 	// 已删除的数据——只记录下来让用户自行决定是否补（--force-update）。
@@ -183,11 +184,14 @@ type AsyncDbService struct {
 	ch           chan ObjectRecord
 	done         chan struct{}
 	wg           sync.WaitGroup
+	closeOnce    sync.Once
+	closeErr     error
 	closed       bool
 	mu           sync.Mutex
 	errors       []error
 	batch        []ObjectRecord
 	flushRetries int
+	dropped      atomic.Int64
 }
 
 // NewAsyncDbService creates an AsyncDbService that buffers and batch-writes object records.
@@ -257,6 +261,7 @@ func (a *AsyncDbService) flushBatch() {
 		if retries >= 3 {
 			logger.Warnf("Dropping %d records after %d failed attempts: %s", n, retries, err)
 			a.batch = a.batch[:0]
+			a.dropped.Add(int64(n))
 			a.mu.Lock()
 			a.flushRetries = 0
 			a.mu.Unlock()
@@ -295,6 +300,7 @@ func (a *AsyncDbService) RecordObject(rec ObjectRecord) error {
 		return fmt.Errorf("record dropped (db service closed): %s", rec.SourceKey)
 	}
 	if !sendSafe(a.ch, rec) {
+		a.dropped.Add(1)
 		a.errors = append(a.errors, fmt.Errorf("RecordObject dropped: %s", rec.SourceKey))
 		return fmt.Errorf("record dropped (channel full): %s", rec.SourceKey)
 	}
@@ -304,25 +310,26 @@ func (a *AsyncDbService) RecordObject(rec ObjectRecord) error {
 // Close flushes remaining records and shuts down the worker.
 // 通过 done 信号通知 worker 排空并退出，而不是关闭 ch——
 // 关闭 ch 后并发的 RecordObject 发送会 panic（Go 向已关闭 channel 发送必 panic），
-// 例如 SaveOnSignal 在 worker 仍在运行时调用 Close 的场景。
+// 例如信号收尾在 worker 仍在运行时调用 Close 的场景。
 // Close 返回后再调用 RecordObject 的记录会被静默丢弃（channel 不再被消费）。
 func (a *AsyncDbService) Close() error {
-	a.mu.Lock()
-	if a.closed {
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		close(a.done)
 		a.mu.Unlock()
-		return nil
-	}
-	a.closed = true
-	close(a.done)
-	a.mu.Unlock()
-	a.wg.Wait()
-	a.mu.Lock()
-	errCount := len(a.errors)
-	a.mu.Unlock()
-	if errCount > 0 {
-		logger.Warnf("DB write errors during sync: %d (check logs for details)", errCount)
-	}
-	return nil
+		a.wg.Wait()
+		a.mu.Lock()
+		errCount := len(a.errors)
+		a.mu.Unlock()
+		if errCount > 0 {
+			logger.Warnf("DB write errors during sync: %d (check logs for details)", errCount)
+		}
+		if dropped := a.dropped.Load(); dropped > 0 {
+			a.closeErr = fmt.Errorf("audit database dropped %d object record(s) during sync; see logs for details", dropped)
+		}
+	})
+	return a.closeErr
 }
 
 // Errors returns any errors that occurred during async writes.

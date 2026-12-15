@@ -29,6 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -140,7 +141,11 @@ type Checkpoint struct {
 	Stats            CheckpointStats                  `json:"stats"`
 	SrcDelayDel      []string                         `json:"src_delay_del,omitempty"`
 	DstDelayDel      []string                         `json:"dst_delay_del,omitempty"`
-	UpdatedAt        time.Time                        `json:"updated_at"`
+	// UnresolvedKeys 保存上次运行以 src_updated / dst_missing 结束、但尚未被解决
+	// 的对象 key。checkpoint 续跑时这些 key 会被重新送进 produce 重新判定，
+	// 不能只靠恢复计数器（会过期）或直接跳过（会让告警消失）。
+	UnresolvedKeys map[string]struct{} `json:"unresolved_keys,omitempty"`
+	UpdatedAt      time.Time           `json:"updated_at"`
 }
 
 // CheckpointManager manages checkpoint persistence
@@ -163,6 +168,7 @@ func newCheckpoint(config *Config) *Checkpoint {
 	return &Checkpoint{
 		PrefixState:      make(map[string]*PrefixState),
 		MultipartUploads: make(map[string]*multipartUploadState),
+		UnresolvedKeys:   make(map[string]struct{}),
 		Config:           config,
 		UpdatedAt:        time.Now(),
 	}
@@ -170,6 +176,18 @@ func newCheckpoint(config *Config) *Checkpoint {
 
 // NewCheckpointManager creates a new checkpoint manager
 func NewCheckpointManager(src, dst object.ObjectStorage, config *Config) *CheckpointManager {
+	if config != nil && config.FilesFrom != "" {
+		// 仅比较 --files-from 路径不够：同一路径的列表内容在续跑前被改过时，
+		// checkpoint 的 pending 集合会对应到完全不同的文件集合。把列表内容摘要
+		// 也纳入配置（validate 时同样参与比较），内容变了就从头开始。
+		if data, err := os.ReadFile(config.FilesFrom); err == nil {
+			sum := md5.Sum(data)
+			config.FilesFromDigest = fmt.Sprintf("%x", sum)
+		} else {
+			logger.Warnf("Failed to read --files-from %q for checkpoint config hash: %v", config.FilesFrom, err)
+			config.FilesFromDigest = ""
+		}
+	}
 	checkpoint := newCheckpoint(config)
 	key := generateCheckpointKey(src.String(), dst.String(), config)
 	var localPath string
@@ -190,17 +208,30 @@ func NewCheckpointManager(src, dst object.ObjectStorage, config *Config) *Checkp
 // generateCheckpointKey creates a unique key based on src, dst and config.
 // The config hash covers the same fields validated by ValidateConfig so that
 // different sync configurations naturally produce different checkpoint files.
+// The removed --delete-src / --perms slots stay as fixed false placeholders so
+// default-config checkpoint names remain compatible.
 func generateCheckpointKey(src, dst string, config *Config) string {
 	h := md5.New()
 	fmt.Fprintf(h, "%s|%s", src, dst)
 	if config != nil {
 		fmt.Fprintf(h, "|%s|%s", config.Start, config.End)
-		fmt.Fprintf(h, "|%v|%v", config.DeleteSrc, config.DeleteDst)
+		// --delete-src / --perms 已移除；保留原来的两个字段位置（恒为 false），
+		// 让使用默认配置创建的旧 checkpoint 文件名保持不变。
+		fmt.Fprintf(h, "|%v|%v", false, config.DeleteDst)
 		fmt.Fprintf(h, "|%v|%v|%v|%v", config.Update, config.ForceUpdate, config.Existing, config.IgnoreExisting)
 		fmt.Fprintf(h, "|%v|%v|%v|%v", config.Links, config.CheckAll, config.CheckNew, config.CheckChange)
-		fmt.Fprintf(h, "|%v|%v", config.Perms, config.Dirs)
+		fmt.Fprintf(h, "|%v|%v", false, config.Dirs)
 		fmt.Fprintf(h, "|%d|%d|%s|%s", config.MaxSize, config.MinSize, config.MaxAge, config.MinAge)
 		fmt.Fprintf(h, "|%s", config.FilesFrom)
+		if config.FilesFromDigest != "" {
+			fmt.Fprintf(h, "|%s", config.FilesFromDigest)
+		}
+		// 这些选项也影响对象内容/元数据写入结果。仅在非默认值时追加到哈希，
+		// 保留默认配置既有的 checkpoint 文件名兼容性；ValidateConfig 始终逐项比较。
+		if config.PreserveMeta || config.TransformMeta || config.DeleteSrcAfter || config.Inplace {
+			fmt.Fprintf(h, "|meta:%v:%v|delete-src-after:%v|inplace:%v",
+				config.PreserveMeta, config.TransformMeta, config.DeleteSrcAfter, config.Inplace)
+		}
 		fmt.Fprintf(h, "|%v", config.MatchFullPath)
 		fmt.Fprintf(h, "|%s|%s", config.StartTime.Format(time.RFC3339), config.EndTime.Format(time.RFC3339))
 		fmt.Fprintf(h, "|%s|%s", strings.Join(config.Include, ","), strings.Join(config.Exclude, ","))
@@ -279,6 +310,9 @@ func (m *CheckpointManager) Load() (*Checkpoint, error) {
 	if ckpt.MultipartUploads == nil {
 		ckpt.MultipartUploads = make(map[string]*multipartUploadState)
 	}
+	if ckpt.UnresolvedKeys == nil {
+		ckpt.UnresolvedKeys = make(map[string]struct{})
+	}
 
 	m.checkpoint = &ckpt
 	m.multipartUploadStore.reset(ckpt.MultipartUploads)
@@ -310,6 +344,7 @@ func (m *CheckpointManager) Save(ckpt *Checkpoint) error {
 	}
 
 	ckpt.RLock()
+	snap.UnresolvedKeys = maps.Clone(ckpt.UnresolvedKeys)
 	snap.PrefixState = make(map[string]*PrefixState, len(ckpt.PrefixState))
 	for name, st := range ckpt.PrefixState {
 		st.RLock()
@@ -397,8 +432,8 @@ func (m *CheckpointManager) ValidateConfig(current *Config) bool {
 		return false
 	}
 
-	if old.DeleteSrc != current.DeleteSrc || old.DeleteDst != current.DeleteDst {
-		logger.Warnf("Checkpoint config mismatch: delete options, old: %v/%v, current: %v/%v", old.DeleteSrc, old.DeleteDst, current.DeleteSrc, current.DeleteDst)
+	if old.DeleteDst != current.DeleteDst {
+		logger.Warnf("Checkpoint config mismatch: delete-dst, old: %v, current: %v", old.DeleteDst, current.DeleteDst)
 		return false
 	}
 
@@ -414,8 +449,8 @@ func (m *CheckpointManager) ValidateConfig(current *Config) bool {
 		return false
 	}
 
-	if old.Perms != current.Perms || old.Dirs != current.Dirs {
-		logger.Warnf("Checkpoint config mismatch: perms/dirs, old: %v/%v, current: %v/%v", old.Perms, old.Dirs, current.Perms, current.Dirs)
+	if old.Dirs != current.Dirs {
+		logger.Warnf("Checkpoint config mismatch: dirs, old: %v, current: %v", old.Dirs, current.Dirs)
 		return false
 	}
 
@@ -425,8 +460,17 @@ func (m *CheckpointManager) ValidateConfig(current *Config) bool {
 		return false
 	}
 
-	if old.FilesFrom != current.FilesFrom {
-		logger.Warnf("Checkpoint config mismatch: files-from, old: %q, current: %q", old.FilesFrom, current.FilesFrom)
+	if old.PreserveMeta != current.PreserveMeta || old.TransformMeta != current.TransformMeta ||
+		old.DeleteSrcAfter != current.DeleteSrcAfter || old.Inplace != current.Inplace {
+		logger.Warnf("Checkpoint config mismatch: metadata/inplace options, old: %v/%v/%v/%v, current: %v/%v/%v/%v",
+			old.PreserveMeta, old.TransformMeta, old.DeleteSrcAfter, old.Inplace,
+			current.PreserveMeta, current.TransformMeta, current.DeleteSrcAfter, current.Inplace)
+		return false
+	}
+
+	if old.FilesFrom != current.FilesFrom || old.FilesFromDigest != current.FilesFromDigest {
+		logger.Warnf("Checkpoint config mismatch: files-from path/content, old: %q/%s, current: %q/%s",
+			old.FilesFrom, old.FilesFromDigest, current.FilesFrom, current.FilesFromDigest)
 		return false
 	}
 
@@ -736,6 +780,43 @@ func (m *CheckpointManager) UpdateLastListedKey(prefix string, obj object.Object
 	})
 }
 
+// AddUnresolvedKey 把尚未解决的 src_updated / dst_missing 对象记入 checkpoint。
+// 解决（成功同步/正常跳过/源对象已删除）后不会再次写入；续跑时通过
+// TakeUnresolvedKeys 取出并重新经过 gate 判定。
+func (m *CheckpointManager) AddUnresolvedKey(key string) {
+	if m == nil {
+		return
+	}
+	m.checkpoint.Lock()
+	if m.checkpoint.UnresolvedKeys == nil {
+		m.checkpoint.UnresolvedKeys = make(map[string]struct{})
+	}
+	m.checkpoint.UnresolvedKeys[key] = struct{}{}
+	m.checkpoint.Unlock()
+}
+
+// TakeUnresolvedKeys 返回并清空 checkpoint 中待重新判定的 key 列表。
+// 先清空再重新判定：这次运行中仍为 src_updated / dst_missing 的 key 会通过
+// AddUnresolvedKey 重新写回，已解决的自然消失；若中途崩溃，磁盘上的旧
+// checkpoint 仍保留它们。
+func (m *CheckpointManager) TakeUnresolvedKeys() []string {
+	if m == nil {
+		return nil
+	}
+	m.checkpoint.Lock()
+	defer m.checkpoint.Unlock()
+	if len(m.checkpoint.UnresolvedKeys) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m.checkpoint.UnresolvedKeys))
+	for key := range m.checkpoint.UnresolvedKeys {
+		keys = append(keys, key)
+	}
+	m.checkpoint.UnresolvedKeys = make(map[string]struct{})
+	sort.Strings(keys)
+	return keys
+}
+
 func (m *CheckpointManager) TrackKey(key, prefix string) {
 	if m == nil {
 		return
@@ -864,24 +945,31 @@ func (m *CheckpointManager) StartPeriodicSave(interval time.Duration) {
 	}()
 }
 
-func (m *CheckpointManager) SaveOnSignal() {
+// installSignalHandler 安装 SIGINT/SIGTERM 收尾逻辑。只要本次运行持有需要
+// 持久化的状态（checkpoint / DB 明细 / gate buffer / CSV）就安装，不能只在
+// --enable-checkpoint 时安装：否则普通 `--db` 运行 Ctrl-C 后 job 永远停在
+// running，异步明细与 gate buffer 也会丢。
+func installSignalHandler(checkpointMgr *CheckpointManager) {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
 		sig := <-sigChan
-		logger.Infof("Received signal %s, saving checkpoint...", sig)
-		m.Stop()
-
-		if err := m.Save(m.checkpoint); err != nil {
-			logger.Errorf("Failed to save checkpoint on signal: %v", err)
-		} else {
-			logger.Infof("Checkpoint saved successfully")
+		logger.Infof("Received signal %s, finalizing...", sig)
+		if checkpointMgr != nil {
+			checkpointMgr.Stop()
+			if err := checkpointMgr.Save(checkpointMgr.checkpoint); err != nil {
+				logger.Errorf("Failed to save checkpoint on signal: %v", err)
+			} else {
+				logger.Infof("Checkpoint saved successfully")
+			}
 		}
 
 		// Flush any pending async DB writes before exiting
 		if syncDbService != nil {
-			_ = syncDbService.Close()
+			if err := syncDbService.Close(); err != nil {
+				logger.Errorf("Failed to flush DB audit records on signal: %v", err)
+			}
 			// 信号中断也要标记 job 结束，否则 jobs 表永久残留 running。
 			// Close 只停异步队列，底层连接仍可用，EndJob 正常生效。
 			// 计数器在 Sync 初始化过程中才创建，这里做 nil 保护，

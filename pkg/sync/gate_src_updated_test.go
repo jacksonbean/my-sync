@@ -244,6 +244,47 @@ func TestRecordSrcUpdatedNilSafe(t *testing.T) {
 	}
 }
 
+// TestGateSrcUpdatedPersistsWhenSizeReverted 验证已标记 src_updated 的对象，即使
+// 源端 size 又回到了记录里的旧 baseline，也必须继续告警/非零退出，不能静默 GateSkip。
+func TestGateSrcUpdatedPersistsWhenSizeReverted(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dst, _ := object.CreateStorage("mem", "", "", "", "")
+	if err := src.Put(ctx, "a.txt", bytes.NewReader([]byte("alpha"))); err != nil { // 5 B
+		t.Fatalf("put src: %s", err)
+	}
+	if err := dst.Put(ctx, "a.txt", bytes.NewReader([]byte("bravo"))); err != nil { // 5 B
+		t.Fatalf("put dst: %s", err)
+	}
+	aObj, _ := src.Head(ctx, "a.txt")
+	gateMock := &mockDbGateService{records: map[string]*sync_db.SyncRecordV2{
+		"a.txt": {Key: "a.txt", SourceMtime: aObj.Mtime(), SourceSize: 5, Status: sync_db.GateStatusSrcUpdated},
+	}}
+	gateSvc = gateMock
+	gateBuf = NewGateRecordBuffer(gateMock, 500, time.Second)
+	syncDbService = nil
+	cfg := &Config{Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64}
+	err := Sync(src, dst, cfg)
+	if err == nil {
+		t.Fatal("src_updated must keep returning non-nil error even after size returns to baseline")
+	}
+	if n := atomic.LoadInt64(&gateSrcUpdatedCount); n != 1 {
+		t.Errorf("gateSrcUpdatedCount = %d, want 1", n)
+	}
+	if n := atomic.LoadInt64(&gateFastSkipCount); n != 0 {
+		t.Errorf("gateFastSkipCount = %d, want 0 (must not silently fast-skip a src_updated row)", n)
+	}
+	if got := readAll(t, dst, "a.txt"); got != "bravo" {
+		t.Errorf("destination for unresolved src_updated was overwritten: got %q", got)
+	}
+	saved := gateMock.getRecord("a.txt")
+	if saved == nil || saved.Status != sync_db.GateStatusSrcUpdated {
+		t.Fatalf("gate record = %+v, want status=%s", saved, sync_db.GateStatusSrcUpdated)
+	}
+	if !strings.Contains(saved.ErrorMsg, "baseline") {
+		t.Errorf("error_msg should explain the baseline-size unresolved state, got %q", saved.ErrorMsg)
+	}
+}
+
 // TestGateSrcUpdatedSamplesAreCapped 验证样本有上限：海量命中时不能把日志刷爆，
 // 完整清单在 gate 表里。
 func TestGateSrcUpdatedSamplesAreCapped(t *testing.T) {

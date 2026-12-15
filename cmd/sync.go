@@ -175,7 +175,7 @@ func selectionFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "files-from",
-			Usage: "read list of files or dirs to sync from FILE",
+			Usage: "read list of object keys or directory prefixes to sync from FILE",
 		},
 		&cli.StringFlag{
 			Name:  "style",
@@ -189,10 +189,6 @@ func syncActionFlags() []cli.Flag {
 		&cli.BoolFlag{
 			Name:  "dirs",
 			Usage: "sync directories or holders",
-		},
-		&cli.BoolFlag{
-			Name:  "perms",
-			Usage: "preserve permissions",
 		},
 		&cli.BoolFlag{
 			Name:  "preserve-meta",
@@ -225,7 +221,7 @@ func syncActionFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "gate",
-			Usage: "two-layer gate mode: auto (default: enable whenever --db is set, fall back to no gate with a warning if it cannot be initialized), on (require the gate; fail the run if it cannot be initialized), off (never use the gate, keep --db detail records only)",
+			Usage: "two-layer gate mode: auto (default: enable whenever --db is set; disabled automatically with --check-all; fall back to no gate with a warning if initialization fails), on (require the gate; incompatible with --check-all; fail the run if it cannot be initialized), off (never use the gate, keep --db detail records only)",
 			Value: "auto",
 		},
 		&cli.StringFlag{
@@ -246,11 +242,6 @@ func syncActionFlags() []cli.Flag {
 			Usage: "put directly to destination file instead of atomic download to temp/rename",
 		},
 		&cli.BoolFlag{
-			Name:    "delete-src",
-			Aliases: []string{"deleteSrc"},
-			Usage:   "delete objects from source those already exist in destination",
-		},
-		&cli.BoolFlag{
 			Name:  "delete-src-after",
 			Usage: "delete the source object after successful processing",
 		},
@@ -261,7 +252,7 @@ func syncActionFlags() []cli.Flag {
 		},
 		&cli.BoolFlag{
 			Name:  "check-all",
-			Usage: "verify integrity of all files in source and destination",
+			Usage: "verify integrity of all files in source and destination (disables the two-layer gate for this run)",
 		},
 		&cli.BoolFlag{
 			Name:  "check-new",
@@ -514,12 +505,6 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		}
 	}
 
-	if conf.Perms {
-		if _, ok := store.(object.FileSystem); !ok {
-			logger.Warnf("%q is not a file system, can not preserve permissions", store)
-			conf.Perms = false
-		}
-	}
 	switch name {
 	case "file", "nfs":
 	case "minio":
@@ -609,7 +594,7 @@ func doSync(c *cli.Context) error {
 		// partial conflict map, missing conflicts. --start/--end,
 		// --checkpoint-file/--enable-checkpoint and --files-from are silently
 		// ignored by flatten, so reject them.
-		for _, f := range []string{"delete-dst", "delete-src", "delete-src-after", "check-all", "check-new", "scan", "scan-single", "dirs", "worker", "manager", "start", "end", "checkpoint-file", "enable-checkpoint", "files-from"} {
+		for _, f := range []string{"delete-dst", "delete-src-after", "check-all", "check-new", "scan", "scan-single", "dirs", "worker", "manager", "start", "end", "checkpoint-file", "enable-checkpoint", "files-from"} {
 			if c.IsSet(f) {
 				return fmt.Errorf("--flatten cannot be used with --%s", f)
 			}

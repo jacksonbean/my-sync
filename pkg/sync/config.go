@@ -37,10 +37,8 @@ type Config struct {
 	Threads           int
 	Update            bool
 	ForceUpdate       bool
-	Perms             bool
 	MaxFailure        int64
 	Dry               bool
-	DeleteSrc         bool
 	DeleteSrcAfter    bool
 	DeleteDst         bool
 	MatchFullPath     bool
@@ -73,8 +71,9 @@ type Config struct {
 	EndTime           time.Time
 	Env               map[string]string `json:"-"`
 
-	FilesFrom string
-	Style     string
+	FilesFrom       string
+	FilesFromDigest string // MD5 of FilesFrom content; filled by NewCheckpointManager
+	Style           string
 
 	EnableCheckpoint     bool
 	CheckpointInterval   time.Duration
@@ -203,11 +202,9 @@ func NewConfigFromCli(c *cli.Context) *Config {
 		ListDepth:            c.Int("list-depth"),
 		Update:               c.Bool("update"),
 		ForceUpdate:          c.Bool("force-update"),
-		Perms:                c.Bool("perms"),
 		Dirs:                 c.Bool("dirs"),
 		Dry:                  c.Bool("dry"),
 		MaxFailure:           c.Int64("max-failure"),
-		DeleteSrc:            c.Bool("delete-src"),
 		DeleteSrcAfter:       c.Bool("delete-src-after"),
 		DeleteDst:            c.Bool("delete-dst"),
 		Exclude:              c.StringSlice("exclude"),

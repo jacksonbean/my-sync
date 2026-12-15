@@ -20,7 +20,7 @@
 | 2 | DSN 指向不存在的库时 gate 建表失败、**静默降级**为无门卫 | gate 库由程序自建；**权限不足一律致命报错**（不再静默降级） | 排障思路要改 |
 | 3 | 多处用 `--force` 强制覆盖 | **`--force` 这个 flag 不存在**，只有 `--force-update` | 照抄会直接 `flag provided but not defined` |
 | 4 | FATAL 退出的任务在 `sync_jobs` 残留 `status=running`、`end_time=NULL` | 已修复：现在正确记 `failed` 并写 `end_time`（空明细表仍会留下） | 清理脚本可简化 |
-| 5 | `--check-all` 无法捕获「保留旧 mtime 的内容变更」 | **仍然成立，但范围变窄**：现在只有「**同大小** + 保留 mtime」才漏；「大小变了 + 保留 mtime」会被新的 `src_updated` 抓到 | 兜底策略可放宽 |
+| 5 | `--check-all` 无法捕获「保留旧 mtime 的内容变更」 | **本版已修复**：`--check-all` 会自动关闭本轮两层 gate，同大小 + 保留 mtime 的变更也能逐对象校验出来（无需去掉 `--db` 或删 gate 记录）；`--gate=on` 与 `--check-all` 互斥 | 兜底策略可恢复 |
 | 6 | 无 | **新增 `src_updated`**：源端 mtime 未变但 size 变了 → 不复制 + 落库 + 退出码非 0 | 新增运维流程 |
 | 7 | 无 | **新增收尾 INFO**：第一层快速路径跳过的对象数（内容一致性本次未验证） | — |
 | 8 | 行号引用 `sync.go:1848-1862` 等 | 代码已变动，行号失效 | 本版不再引用行号 |
@@ -75,7 +75,8 @@
 - **盲区**（本版更新）：刻意保留旧 mtime 的写入方式（`cp -p`、解 tar 带 `-p` 等）会被 `--update` 跳过。
   现在分两种情况：
   - **大小也变了** → 启用 `--db` 时会被 `src_updated` 抓到（不复制，但告警 + 落库 + 退出码非 0）；
-  - **大小没变**（同长度原地改写）→ **任何自动机制都抓不到**，只能用 `--check-all` 兜底（且要按 2.6 的方式跑）。
+  - **大小没变**（同长度原地改写）→ **任何自动机制都抓不到**，只能用 `--check-all` 兜底
+    （它会自动关闭本轮两层 gate，见 4.4）。
 
 ### 2.3 `--check-new`：传后校验
 
@@ -102,8 +103,10 @@
   **例外**：`dst_missing` 与 `src_updated` 始终绕过白名单落库。
 - **双层 gate**（设 `--db` 自动启用）：
   - **第一层**：拿 gate 记录比对当前 listing 的 mtime + size，都没变 → 直接跳过，**零额外 S3 API 调用**；
-  - **第二层**：只有第一层放行的对象才 Head 目标端裁决（目标 mtime ≥ 源 → 跳过保护目标）。
-  - gate 表名由 src/dst 自动决定（`sync_records_v2_<md5(src|dst)[:8]>`），同一对源目恒定，跨运行/多 worker 天然共享。
+  - **第二层**：只有第一层放行的对象才 Head 目标端裁决（目标 mtime ≥ 源 → 跳过保护目标）；
+    用的是实时 `Head` 而非 listing 快照，Head 重试后仍失败按 failed 处理并拒绝覆盖（退出码非 0）。
+  - gate 表名由 src/dst 自动决定（`sync_records_v2_<md5(src|dst)[:8]>`），同一对源目恒定，跨运行共享；
+    `--db`（及 gate）当前与 `--worker`/`--manager` 互斥。
 - **权限语义（重要，与旧版不同）**：账号没有建库/建表/读写权限时**一律致命报错**，
   只有「没有建库权限但库已存在且账号能访问」才打 WARNING 继续。
   非权限类失败（如 MySQL 不可达）在 `--gate auto`（默认）下才降级为无 gate 并告警；
@@ -111,7 +114,8 @@
 
 ### 2.5 删除语义（重要）
 
-- 所有删除逻辑由 `--delete-src`、`--delete-dst`、`--delete-src-after` 三个开关显式打开。
+- 所有删除逻辑由 `--delete-dst`、`--delete-src-after` 两个开关显式打开
+  （`--delete-src` 与 `--perms` 已移除；传旧参数会直接报 unknown flag）。
 - **不带这些参数 = 零删除**。源文件删除后，下次同步只是「列举不到」，S3 副本原样保留——正是「可恢复」诉求。
 - 同名文件在源上重建后，mtime 是新的，会重新上传覆盖 S3 旧版本（符合恢复语义）。
 - `deleted` 只是 DB 记录的过滤词，不用删除参数就永远不会出现；本方案不使用任何 `--delete-*`。
@@ -148,7 +152,7 @@ mysql -N -e "SELECT \`key\` FROM juicefs_gate.sync_records_v2_<hash> WHERE statu
 
 **残留盲区**：mtime 和 size **都**没变（同长度原地改写）时，listing 层面没有任何信号，
 第一层会直接跳过。收尾会打印一行 INFO 告知快速路径跳过了多少对象，但**不逐条列出**
-（那等于列出全部已同步对象）。需要内容校验时用 `--check-all`，且必须按 4.4 的方式跑。
+（那等于列出全部已同步对象）。需要内容校验时用 `--check-all`；它会自动关闭本轮两层 gate（见 4.4）。
 
 ---
 
@@ -286,18 +290,21 @@ crontab（每 10 分钟）：
 
 ### 4.4 定期全量校验（抓同长度原地改写）
 
-> ⚠️ **开 `--db` 时 `--check-all` 抓不到「保留 mtime 的变更」**——第一层 gate 的跳过发生在
-> 列举阶段，早于任何校验逻辑，`--check-all` 只作用于通过 gate 的对象。实测确认。
+本版行为：**`--check-all` 会自动关闭本轮两层 gate**（`--gate=on` 与 `--check-all` 组合会直接报错），
+走与 `--gate=off` 相同的无门卫比较/校验逻辑。因此带 `--db` 也能让 `--check-all` 真正校验所有对象，
+不会再出现「gate 在列举阶段就把对象跳过、校验根本没执行」的旧问题。
 
-三条路可选：
+可直接运行（`--db` 可保留，用于记录明细；本轮不写 gate 表）：
 
 ```bash
-# ① 去掉 --db 跑（推荐：最简单，且不污染 gate 记录）
-./juicefs sync --check-all -p 20 --no-https /data/mydir/ s3://mybucket/prefix/
+# 带 --db 也可以：--check-all 自动关闭 gate，明细仍落 MySQL
+./juicefs sync --db mysql://root@127.0.0.1:3310 --check-all -p 20 --no-https /data/mydir/ s3://mybucket/prefix/
 
-# ② 删掉 gate 表里对应记录后带 --db 重跑
-# ③ --force-update 全量覆盖（代价最大，会覆盖目标端应用写入的数据）
+# 或者去掉 --db（不写任何 DB / gate）
+./juicefs sync --check-all -p 20 --no-https /data/mydir/ s3://mybucket/prefix/
 ```
+
+`--force-update` 全量覆盖仍可用（代价最大，且会覆盖目标端应用写入的数据）。
 
 ---
 
@@ -375,7 +382,8 @@ grep -E "src-updated|dst-missing" /opt/juicefs/logs/sync-incr-xxx.log
 7. **checkpoint 文件名含配置哈希**（含 `--check-all` / `--check-new` / `--update` / `--start` 等）：
    **改了这些 flag 就换了一个 checkpoint 文件**，旧的那个会留在桶里并被后续运行计为 `extra`。
    另外 `src_updated` / `dst_missing` / 失败时 checkpoint **保留不删**，桶里会残留 checkpoint 文件——
-   定期检查桶根有没有 `.juicefs-sync-checkpoint.*.json`。
+   定期检查桶根有没有 `.juicefs-sync-checkpoint.*.json`。未解决的 `src_updated` / `dst_missing`
+   key 会记入 checkpoint 并在续跑时重新判定；`--dry` 不读取/写入/删除 checkpoint。
 8. **明细表不自动清理**：每次运行新建一张 `objects_<job_id>`，迁移几十轮后会累积大量表，需自行归档。
    清理时**不要删 gate 表**（`juicefs_gate.sync_records_v2_*`），它是增量判断的事实来源。
 9. **FATAL 退出的 job 现在会正确记 `failed` 并写 `end_time`**（旧版会残留 `running`），
@@ -665,18 +673,22 @@ re-sync those keys with --files-from <list> --force-update ...
 **补同步验证**：导出清单 → `--files-from resync.txt --force-update` → `copied: 1 (52 B)`、
 exit=0、目标端变 52 B、gate 记录回到 `status='success'` / `source_size=52`。闭环成立。
 
-### Run 3 — 带 `--db` + `--check-all`（想兜底抓 fileA02）
+### Run 3 — 带 `--db` + `--check-all`（旧版实测已过时；本版行为已修复）
 
-`Found: 32, skipped: 30, copied: 0, extra: 2, failed: 0`，exit=0。fileA02 仍未被抓——
-**gate 第一层跳过发生在列举阶段，早于任何校验逻辑**，`--check-all` 只作用于通过 gate 的对象。
-（与旧版结论一致。）
+> 旧版实测：`Found: 32, skipped: 30, copied: 0, extra: 2, failed: 0`，exit=0，fileA02 仍未被抓——
+> 当时 gate 第一层跳过发生在列举阶段，早于任何校验逻辑。
+>
+> **本版修复**：`--check-all` 会自动关闭本轮两层 gate（`--gate=on` 与 `--check-all` 组合会直接报错），
+> 带 `--db` 时也走无门卫校验逻辑，不会再被 GateSkip 短路；明细仍落 MySQL，本轮不写 gate 表。
+> 本版未重跑该 MinIO 实测，行为由 `pkg/sync/gate_checkall_test.go` 单测覆盖（含
+> `--force-update --check-all`）。
 
 > `extra` 从 1 变成 2：多出来的是 Run 2' 留下的
 > `.juicefs-sync-checkpoint.c51a2f34....json`。checkpoint 文件名包含配置哈希
 > （含 `--check-all` / `--check-new` 等），Run 2' 用 `--check-new`、Run 3 用 `--check-all`
 > → **换了一个 checkpoint 文件**，旧的那个留在桶里被计为 `extra`。见注意事项 7。
 
-### Run 4 — 去掉 `--db` + `--check-all`
+### Run 4 — 去掉 `--db` + `--check-all`（与修复后的 Run 3 等价）
 
 日志 `Checked dirA/fileA02.txt OK (but NOT equal)`，`Found: 32, copied: 1, checked: 31`，exit=0，
 S3 上 fileA02 变为新内容 ✅。（与旧版结论一致。）

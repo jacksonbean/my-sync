@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	gosync "sync"
@@ -210,7 +211,6 @@ func TestCheckpointManagerValidateConfig(t *testing.T) {
 		End:            "z",
 		Include:        []string{"a*"},
 		Exclude:        []string{"b*"},
-		DeleteSrc:      true,
 		DeleteDst:      true,
 		Update:         true,
 		ForceUpdate:    true,
@@ -220,7 +220,10 @@ func TestCheckpointManagerValidateConfig(t *testing.T) {
 		CheckAll:       true,
 		CheckNew:       true,
 		CheckChange:    true,
-		Perms:          true,
+		PreserveMeta:   true,
+		TransformMeta:  true,
+		DeleteSrcAfter: true,
+		Inplace:        true,
 		Dirs:           true,
 		MaxSize:        100,
 		MinSize:        10,
@@ -276,9 +279,37 @@ func TestCheckpointManagerValidateConfig(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "perms_dirs",
+			name: "dirs",
 			mutate: func(c *Config) {
 				c.Dirs = false
+			},
+			want: false,
+		},
+		{
+			name: "preserve_meta",
+			mutate: func(c *Config) {
+				c.PreserveMeta = false
+			},
+			want: false,
+		},
+		{
+			name: "transform_meta",
+			mutate: func(c *Config) {
+				c.TransformMeta = false
+			},
+			want: false,
+		},
+		{
+			name: "delete_src_after",
+			mutate: func(c *Config) {
+				c.DeleteSrcAfter = false
+			},
+			want: false,
+		},
+		{
+			name: "inplace",
+			mutate: func(c *Config) {
+				c.Inplace = false
 			},
 			want: false,
 		},
@@ -631,5 +662,74 @@ func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 	wrongBaseKey := "subdir/target" + mgr.checkpointKey
 	if _, err := base.Head(ctx, wrongBaseKey); err == nil {
 		t.Errorf("checkpoint should NOT exist at wrong path %q", wrongBaseKey)
+	}
+}
+
+// TestDryRunPreservesCheckpoint 验证 --dry --enable-checkpoint 不读取、不覆盖、
+// 也不删除之前真实运行留下的 checkpoint。
+func TestDryRunPreservesCheckpoint(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "dry-ckpt-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "dry-ckpt-dst", "", "", "")
+	putObjects(t, src, "a.txt")
+	ckdir := t.TempDir()
+	seedCfg := &Config{
+		Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true,
+		EnableCheckpoint: true, CheckpointFile: ckdir, CheckpointInterval: time.Hour,
+	}
+	mgr := NewCheckpointManager(src, dst, seedCfg)
+	mgr.checkpoint.PrefixState[""] = &PrefixState{
+		ListDone:      false,
+		LastListedKey: "a.txt",
+		PendingKeys:   make(map[string]object.Object),
+		FailedKeys:    make(map[string]object.Object),
+	}
+	if err := mgr.Save(mgr.checkpoint); err != nil {
+		t.Fatalf("seed checkpoint: %v", err)
+	}
+
+	dryCfg := *seedCfg
+	dryCfg.Dry = true
+	if err := Sync(src, dst, &dryCfg); err != nil {
+		t.Fatalf("dry Sync: %v", err)
+	}
+	loader := NewCheckpointManager(src, dst, seedCfg)
+	ckpt, err := loader.Load()
+	if err != nil {
+		t.Fatalf("dry run deleted or broke existing checkpoint: %v", err)
+	}
+	if _, ok := ckpt.PrefixState[""]; !ok {
+		t.Fatalf("checkpoint prefix state was modified by dry run: %+v", ckpt.PrefixState)
+	}
+}
+
+// TestCheckpointFilesFromContentValidation 验证 --files-from 内容变化会让
+// checkpoint 配置校验失败并换一个 checkpoint 文件名，而不是沿用旧 pending 集合。
+func TestCheckpointFilesFromContentValidation(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "ffdigest-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "ffdigest-dst", "", "", "")
+	listPath := filepath.Join(t.TempDir(), "files-from.txt")
+	if err := os.WriteFile(listPath, []byte("a\n"), 0o644); err != nil {
+		t.Fatalf("write list: %v", err)
+	}
+	cfg := &Config{
+		Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64,
+		FilesFrom: listPath, EnableCheckpoint: true, CheckpointFile: t.TempDir(), CheckpointInterval: time.Hour,
+	}
+	mgr := NewCheckpointManager(src, dst, cfg)
+	if cfg.FilesFromDigest == "" {
+		t.Fatal("FilesFromDigest was not computed")
+	}
+	oldKey := mgr.checkpointKey
+
+	if err := os.WriteFile(listPath, []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatalf("modify list: %v", err)
+	}
+	cur := *cfg
+	NewCheckpointManager(src, dst, &cur)
+	if mgr.ValidateConfig(&cur) {
+		t.Fatal("changed --files-from content must fail checkpoint config validation")
+	}
+	if newKey := generateCheckpointKey(src.String(), dst.String(), &cur); newKey == oldKey {
+		t.Fatal("changed --files-from content should produce a different checkpoint file name")
 	}
 }

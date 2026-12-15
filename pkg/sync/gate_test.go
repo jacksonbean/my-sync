@@ -91,10 +91,11 @@ func TestFirstGate(t *testing.T) {
 	if r := firstGate(obj, recSrcUpdated, false); r != sync_db.GateSrcUpdated {
 		t.Errorf("src_updated status, still divergent: expected SrcUpdated, got %v", r)
 	}
-	// 4d. src_updated 状态 + size 已经变回去 → 正常跳过（源端回到上次同步的大小）
+	// 4d. src_updated 状态 + size 已经变回去 → 仍必须持续告警；不能静默恢复 GateSkip，
+	// 否则源端可能只是换成另一个同长度内容，告警就消失了（直到真正重新同步成功才清除）。
 	objBack := &mockObject{key: "a/b/c", size: 200, mtime: now}
-	if r := firstGate(objBack, recSrcUpdated, false); r != sync_db.GateSkip {
-		t.Errorf("src_updated status, size matches record: expected Skip, got %v", r)
+	if r := firstGate(objBack, recSrcUpdated, false); r != sync_db.GateSrcUpdated {
+		t.Errorf("src_updated status, size returned to baseline: expected SrcUpdated, got %v", r)
 	}
 	// 4e. src_updated 状态 + mtime 变了 → 放行第二层（源端又被正常改写了）
 	objNewer := &mockObject{key: "a/b/c", size: 100, mtime: now.Add(time.Hour)}
@@ -106,6 +107,12 @@ func TestFirstGate(t *testing.T) {
 	recOld := &sync_db.SyncRecordV2{Status: "success", SourceMtime: now, SourceSize: 100}
 	if r := firstGate(objNewer, recOld, false); r != sync_db.GateNeedSecondGate {
 		t.Errorf("mtime newer: expected NeedSecondGate, got %v", r)
+	}
+	// 5b. 源 mtime 变旧（例如从备份恢复）同样属于 mtime 改变，不能当成“未变”；
+	// 必须交给第二层实时 Head 保护目标端新数据。
+	objOlder := &mockObject{key: "a/b/c", size: 100, mtime: now.Add(-time.Hour)}
+	if r := firstGate(objOlder, recOld, false); r != sync_db.GateNeedSecondGate {
+		t.Errorf("mtime older: expected NeedSecondGate, got %v", r)
 	}
 }
 

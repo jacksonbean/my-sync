@@ -105,9 +105,7 @@ func TestSync(t *testing.T) {
 		Threads:     50,
 		ListThreads: 1,
 		Update:      true,
-		Perms:       true,
 		Dry:         false,
-		DeleteSrc:   false,
 		Limit:       -1,
 		DeleteDst:   false,
 		Exclude:     []string{"c*"},
@@ -194,9 +192,7 @@ func TestSyncIncludeAndExclude(t *testing.T) {
 		Threads:     50,
 		ListThreads: 1,
 		Update:      true,
-		Perms:       true,
 		Dry:         false,
-		DeleteSrc:   false,
 		DeleteDst:   false,
 		Verbose:     false,
 		Limit:       -1,
@@ -335,7 +331,6 @@ func TestSyncLink(t *testing.T) {
 	if err := Sync(a, b, &Config{
 		Threads:     50,
 		Update:      true,
-		Perms:       true,
 		ListThreads: 1,
 		Links:       true,
 		Quiet:       true,
@@ -430,7 +425,6 @@ func TestSyncLinkWithOutFollow(t *testing.T) {
 		Threads:     50,
 		ListThreads: 1,
 		Update:      true,
-		Perms:       true,
 		Quiet:       true,
 		ForceUpdate: true,
 		Limit:       -1,
@@ -466,7 +460,6 @@ func TestSingleLink(t *testing.T) {
 		Threads:     50,
 		ListThreads: 1,
 		Update:      true,
-		Perms:       true,
 		Links:       true,
 		Quiet:       true,
 		Limit:       -1,
@@ -503,7 +496,6 @@ func TestSyncCheckAllLink(t *testing.T) {
 
 	if err := Sync(a, b, &Config{
 		Threads:     50,
-		Perms:       true,
 		Links:       true,
 		Quiet:       true,
 		ListThreads: 1,
@@ -543,7 +535,6 @@ func TestSyncCheckNewLink(t *testing.T) {
 
 	if err := Sync(a, b, &Config{
 		Threads:     50,
-		Perms:       true,
 		Links:       true,
 		Quiet:       true,
 		ListThreads: 1,
@@ -601,7 +592,6 @@ func TestLimits(t *testing.T) {
 	config := &Config{
 		Threads:     50,
 		Update:      true,
-		Perms:       true,
 		MaxSize:     math.MaxInt64,
 		ListThreads: 1,
 	}

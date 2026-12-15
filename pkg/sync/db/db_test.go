@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +46,34 @@ func (m *mockDbService) count() int {
 	return len(m.records)
 }
 
+type failBatchDbService struct {
+	mockDbService
+}
+
+func (m *failBatchDbService) RecordObjects(recs []ObjectRecord) error {
+	return fmt.Errorf("simulated batch write failure")
+}
+
+// TestAsyncDbServiceCloseReportsDroppedRecords 验证审计明细写入连续失败并丢弃
+// 记录时，Close 必须返回非 nil 错误，让调用方把 job 标 failed、退出码非 0。
+func TestAsyncDbServiceCloseReportsDroppedRecords(t *testing.T) {
+	a := NewAsyncDbService(&failBatchDbService{})
+	a.mu.Lock()
+	a.batch = append(a.batch, ObjectRecord{SourceKey: "a"}, ObjectRecord{SourceKey: "b"})
+	a.mu.Unlock()
+	// 连续 3 次 flush 失败后 AsyncDbService 丢弃当前 batch（2 条记录）。
+	for i := 0; i < 3; i++ {
+		a.flushBatch()
+	}
+	err := a.Close()
+	if err == nil {
+		t.Fatal("Close should report dropped audit records, got nil")
+	}
+	if !strings.Contains(err.Error(), "dropped 2 object record") {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}
+
 // TestAsyncDbServiceFlushOnClose 验证 Close 会排空并刷出所有已入队记录。
 func TestAsyncDbServiceFlushOnClose(t *testing.T) {
 	mock := &mockDbService{}
@@ -70,7 +99,7 @@ func TestAsyncDbServiceFlushOnClose(t *testing.T) {
 
 // TestAsyncDbServiceCloseWhileSending 回归测试：Close 与并发 RecordObject 共存时不能 panic。
 // 原实现 Close 直接 close(ch)，并发发送会 panic: send on closed channel
-// （如 SaveOnSignal 在 worker 仍在运行时调用 Close 的场景）。
+// （如信号收尾在 worker 仍在运行时调用 Close 的场景）。
 func TestAsyncDbServiceCloseWhileSending(t *testing.T) {
 	mock := &mockDbService{}
 	a := NewAsyncDbService(mock)

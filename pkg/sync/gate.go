@@ -42,7 +42,7 @@ func firstGate(obj object.Object, record *sync_db.SyncRecordV2, forceUpdate bool
 	// source_mtime 列是 DATETIME（为兼容老 MySQL 去掉毫秒），因此比较时必须
 	// 把对象 mtime 截断到秒，否则亚秒级 mtime（如本地文件系统）永远判为
 	// "变新"，第一层门卫永远无法命中，每次运行都退化为全量第二层 Head。
-	mtimeUnchanged := !obj.Mtime().Truncate(time.Second).After(record.SourceMtime.Truncate(time.Second))
+	mtimeUnchanged := obj.Mtime().Truncate(time.Second).Equal(record.SourceMtime.Truncate(time.Second))
 
 	if !mtimeUnchanged {
 		// mtime 变了 → 放行到第二层，让目标端实时状态做最终裁决
@@ -53,6 +53,14 @@ func firstGate(obj object.Object, record *sync_db.SyncRecordV2, forceUpdate bool
 
 	// mtime 未变：size 来自同一个 listing，**不增加任何 API 调用**，因此可以免费参与判定。
 	if obj.Size() == record.SourceSize {
+		// 已标记为 src_updated 的记录不能因为源端 size 又回到旧 baseline 就静默
+		// 变成 GateSkip：信号必须持续到真正重新同步成功（RecordSuccess 覆盖记录）。
+		// 否则源端可能只是换成了另一个同长度内容，告警却消失、gate 行永久陈旧。
+		if record.Status == sync_db.GateStatusSrcUpdated {
+			logger.Debugf("firstGate: %s src_updated is still unresolved (size returned to baseline %d), keep alerting",
+				obj.Key(), obj.Size())
+			return sync_db.GateSrcUpdated
+		}
 		logger.Debugf("firstGate: %s mtime+size unchanged (%s, %d B), skip",
 			obj.Key(), record.SourceMtime.Format(time.RFC3339), obj.Size())
 		return sync_db.GateSkip
@@ -426,6 +434,10 @@ func RecordSrcUpdated(buf *GateRecordBuffer, obj object.Object, rec *sync_db.Syn
 
 // srcUpdatedNote 生成 src_updated 记录的可读诊断信息。
 func srcUpdatedNote(oldSize, newSize int64, mtime time.Time) string {
+	if oldSize == newSize {
+		return fmt.Sprintf("source remains flagged src_updated: its size is back to the recorded baseline %d bytes while mtime stayed %s; "+
+			"destination was NOT overwritten and the alert stays active until a successful re-sync", oldSize, mtime.UTC().Format(time.RFC3339))
+	}
 	return fmt.Sprintf("source size changed %d -> %d bytes while mtime stayed %s; "+
 		"destination holds the old content and was NOT overwritten",
 		oldSize, newSize, mtime.UTC().Format(time.RFC3339))
