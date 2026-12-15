@@ -2074,6 +2074,13 @@ func modeRules(config *Config) []rule {
 	return parseIncludeRules(os.Args)
 }
 
+// skipScanDir mirrors produce()'s directory handling for scan modes: without
+// --dirs, directory entries (including the file backend's root "") are not
+// objects and must not show up as missing in --scan / --scan-single results.
+func skipScanDir(obj object.Object, config *Config) bool {
+	return !config.Dirs && obj.IsDir() && (!config.Links || !obj.IsSymlink())
+}
+
 func filterKey(o object.Object, now time.Time, rules []rule, config *Config) bool {
 	var ok bool = true
 	if !o.IsDir() && !o.IsSymlink() {
@@ -2722,6 +2729,9 @@ func scanSingle(src object.ObjectStorage, config *Config) (retErr error) {
 		if !filterKey(obj, startTime, rules, config) {
 			continue
 		}
+		if skipScanDir(obj, config) {
+			continue
+		}
 		total++
 		key := keyPrefix + obj.Key()
 		if syncDbService != nil {
@@ -2780,6 +2790,9 @@ func scanOnlyCSV(src, dst object.ObjectStorage, config *Config) error {
 			// 两端用同一套规则过滤，与正常同步路径（produce 里的 filter）保持一致；
 			// 以前 scan 模式完全不过滤，include/exclude/size/age 全部静默失效。
 			if !filterKey(o, startTime, rules, config) {
+				continue
+			}
+			if skipScanDir(o, config) {
 				continue
 			}
 			return o, true
@@ -2912,6 +2925,9 @@ func scanOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 			// 两端用同一套规则过滤，与正常同步路径（produce 里的 filter）保持一致；
 			// 以前 scan 模式完全不过滤，include/exclude/size/age 全部静默失效。
 			if !filterKey(o, startTime, rules, config) {
+				continue
+			}
+			if skipScanDir(o, config) {
 				continue
 			}
 			return o, true
@@ -3664,7 +3680,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 				return fmt.Errorf("DB audit records were not fully written: %w", dbCloseErr)
 			}
 			if checkpointMgr != nil && abortErr == nil {
-				if e := checkpointMgr.DeleteCheckpoint(); e != nil {
+				if e := checkpointMgr.DeleteCheckpoint(); e != nil && !errors.Is(e, os.ErrNotExist) {
 					logger.Warnf("Failed to delete checkpoint after completion: %v", e)
 				}
 			}
