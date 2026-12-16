@@ -288,7 +288,7 @@ SELECT source_key, error_msg FROM juicefs_sync.objects_<job_id> WHERE status = '
 > **为什么 `--update` 在 gate 下无关？** gate 生效时，同 key 决策完全由两层 gate 处理；
 > 第二层本身就按 `dst.mtime >= src.mtime` 跳过、保护目标端新数据。`--update` 只在无 gate 的普通分支有效：
 > 目标端存在时 `src.mtime > dst.mtime` 才复制，相等/更旧跳过（**不是“内容变化就复制”**）。
-> 详见 [6.1](#61-mtime-与--update-的边界)。
+> 详见 [6.1](#61-mtime-与-update-参数的边界)。
 
 ### 3.4 其他增强能力
 
@@ -488,7 +488,7 @@ mysql -h dbhost -u syncuser -p -N -e \
 
 ## 6. 运维约束与已知边界
 
-### 6.1 mtime 与 `--update` 的边界
+### 6.1 mtime 与 update 参数的边界
 
 - **同一秒内改写且大小不变**：mtime 按秒截断后与旧值相同、size 没变 → 第一层 `GateSkip`，不会有 Head/复制
   （已知盲区；只能 `--check-all`，且不能带 `--update`）。
