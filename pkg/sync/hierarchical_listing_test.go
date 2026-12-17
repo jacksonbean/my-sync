@@ -1,9 +1,12 @@
 package sync
 
 import (
+	"bytes"
 	"math"
 	"os"
 	"testing"
+
+	"github.com/juicedata/juicefs/pkg/object"
 )
 
 // TestHierarchicalListingErrorFails 验证 --list-threads > 1 时，层级 listing
@@ -20,6 +23,36 @@ func TestHierarchicalListingErrorFails(t *testing.T) {
 	cfg := &Config{Threads: 1, ListThreads: 2, ListDepth: 2, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
 	if err := Sync(failing, dst, cfg); err == nil {
 		t.Fatal("hierarchical listing error must fail Sync, got nil")
+	}
+}
+
+// TestHierarchicalListingSuccess 验证 --list-threads > 1 的正常路径：目录分片
+// listing 后所有子目录对象都能发送到 worker，且新增的 producer 清理逻辑不会
+// 在正常完成时死锁/漏掉 channel 内容。
+func TestHierarchicalListingSuccess(t *testing.T) {
+	os.Args = []string{}
+	src, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	if err != nil {
+		t.Fatalf("create src: %s", err)
+	}
+	dst, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	if err != nil {
+		t.Fatalf("create dst: %s", err)
+	}
+	keys := []string{"a/one.dat", "a/two.dat", "a/b/deep.dat", "z.dat"}
+	for _, key := range keys {
+		if err := src.Put(ctx, key, bytes.NewReader([]byte(key))); err != nil {
+			t.Fatalf("put %s: %s", key, err)
+		}
+	}
+	cfg := &Config{Threads: 2, ListThreads: 2, ListDepth: 2, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+	if err := Sync(src, dst, cfg); err != nil {
+		t.Fatalf("hierarchical listing sync: %s", err)
+	}
+	for _, key := range keys {
+		if got := readAll(t, dst, key); got != key {
+			t.Fatalf("dst %s = %q, want %q", key, got, key)
+		}
 	}
 }
 

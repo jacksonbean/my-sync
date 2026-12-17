@@ -1722,12 +1722,22 @@ func startSingleProducer(tasks chan<- object.Object, src, dst object.ObjectStora
 			return fmt.Errorf("list %s: %s", dst, err)
 		}
 	}
-	return produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix)
+	err = produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix)
+	// produce 可能因 listing 失败、--limit 等提前返回；此时 filter 已因 done 关闭退出，
+	// 但 listAll 的流式 goroutine 还可能阻塞在发送上。把原始 channel 排空，
+	// 让它们正常关闭退出（否则 abort 后这些 goroutine 会泄漏到进程结束）。
+	for range srckeys {
+	}
+	for range dstkeys {
+	}
+	return err
 }
 
 func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstkeys <-chan object.Object, config *Config, checkpointMgr *CheckpointManager, prefix string) (retErr error) {
-	srckeys = filter(srckeys, config.rules, config)
-	dstkeys = filter(dstkeys, config.rules, config)
+	produceDone := make(chan struct{})
+	defer close(produceDone)
+	srckeys = filter(srckeys, config.rules, config, produceDone)
+	dstkeys = filter(dstkeys, config.rules, config, produceDone)
 
 	// --check-all 必须逐对象校验，不能被门卫跳过；即使调用方绕过 Sync 的
 	// gate 初始化直接注入 gateSvc，这里也要退回无门卫的比较逻辑。
@@ -1738,8 +1748,6 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 	// - --ignore-existing 的 skip 决策完全由 dst listing 决定，门卫的 DB 状态不影响决策，
 	//   逐对象查询纯属浪费，直接跳过。
 	useFirstGate := gateActive && !config.ForceUpdate && !config.IgnoreExisting
-	produceDone := make(chan struct{})
-	defer close(produceDone)
 	var srcCh <-chan gatedObject
 	if useFirstGate {
 		// 批量预取 gate 记录，避免单 goroutine 逐对象 SELECT（N+1 查询）拖慢 produce
@@ -2108,25 +2116,32 @@ func filterKey(o object.Object, now time.Time, rules []rule, config *Config) boo
 	return ok
 }
 
-func filter(keys <-chan object.Object, rules []rule, config *Config) <-chan object.Object {
+func filter(keys <-chan object.Object, rules []rule, config *Config, done <-chan struct{}) <-chan object.Object {
 	r := make(chan object.Object)
 	now := time.Now()
 	go func() {
+		defer close(r)
 		for o := range keys {
 			if o == nil {
 				// Telling that the listing has failed
-				r <- nil
+				select {
+				case r <- nil:
+				case <-done:
+				}
 				break
 			}
 			if filterKey(o, now, rules, config) {
-				r <- o
+				select {
+				case r <- o:
+				case <-done:
+					return
+				}
 			} else {
 				logger.Debugf("exclude %s size: %d, mtime: %s", o.Key(), o.Size(), o.Mtime())
 				excluded.Increment()
 				excludedBytes.IncrInt64(o.Size())
 			}
 		}
-		close(r)
 	}()
 	return r
 }
@@ -2617,6 +2632,26 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		}
 	}()
 
+	var srckeys, dstkeys <-chan object.Object
+	// cleanup 必须在 produce 返回后执行（包括出错提前返回）：
+	// 先排空原始 channel，让 listCommonPrefix / listAll 的发送方能够正常结束；
+	// 再关闭 commonPrefix 让分发 goroutine 退出，并等待其子 prefix goroutine。
+	// 释放 concurrentList 令牌放在等待 done 之前，否则子 prefix 可能拿不到令牌而死锁。
+	cleanup := func() {
+		if srckeys != nil {
+			for range srckeys {
+			}
+		}
+		if dstkeys != nil {
+			for range dstkeys {
+			}
+		}
+		close(commonPrefix)
+		<-config.concurrentList
+		<-done
+		config.concurrentList <- 1
+	}
+
 	startAfter := checkpointMgr.GetLastListedKey(prefix)
 
 	var onChildPrefix func(string)
@@ -2630,17 +2665,19 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		}
 	}
 
-	srckeys, err := listCommonPrefix(src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix)
+	var err error
+	srckeys, err = listCommonPrefix(src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix)
 	if err == utils.ErrNotSUP {
+		cleanup()
 		return startSingleProducer(tasks, src, dst, prefix, config, checkpointMgr)
 	} else if err != nil {
+		cleanup()
 		return fmt.Errorf("list %s with delimiter: %s", src, err)
 	}
 	var dcp chan object.Object
 	if config.DeleteDst {
 		dcp = commonPrefix // search common prefix in dst
 	}
-	var dstkeys <-chan object.Object
 	if config.ForceUpdate {
 		t := make(chan object.Object)
 		close(t)
@@ -2648,24 +2685,17 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 	} else {
 		dstkeys, err = listCommonPrefix(dst, prefix, dcp, !config.Links, startAfter, nil)
 		if err == utils.ErrNotSUP {
+			cleanup()
 			return startSingleProducer(tasks, src, dst, prefix, config, checkpointMgr)
 		} else if err != nil {
+			cleanup()
 			return fmt.Errorf("list %s with delimiter: %s", dst, err)
 		}
 	}
 	// sync returned objects
-	if err := produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix); err != nil {
-		return err
-	}
-	// consume all the keys from dst
-	for range dstkeys {
-	}
-	close(commonPrefix)
-
-	<-config.concurrentList
-	<-done
-	config.concurrentList <- 1
-	return nil
+	err = produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix)
+	cleanup()
+	return err
 }
 
 // scanSingle lists a single bucket and records object metadata via ListObjects (no Head calls).
@@ -2987,6 +3017,9 @@ func scanOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 
 // Sync syncs all the keys between to object storage
 func Sync(src, dst object.ObjectStorage, config *Config) error {
+	if config.CheckAll && config.Update {
+		return fmt.Errorf("--check-all cannot be used with --update: --check-all must verify every object against the checksum; --update could skip a newer destination before checksum verification")
+	}
 	preserveMeta = config.PreserveMeta
 	transformMeta = config.TransformMeta
 	scannedKeys = sync.Map{}
@@ -3252,6 +3285,11 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 				logger.Infof("Force reset checkpoint, starting fresh")
 			} else if ckpt, err := checkpointMgr.Load(); err == nil {
 				if checkpointMgr.ValidateConfig(config) {
+					// 续跑只恢复待办状态（prefix / pending / failed / multipart），不回填上一轮计数：
+					// unresolved / pending / failed 会被重新处理，若再回填旧计数，Found、skipped、copied
+					// 等会被重复累加（例如 2 个实际对象续跑时打印 Found: 4）。每轮 job 的计数按本轮
+					// 实际处理的对象独立统计；在周期保存启动前清掉旧 Stats，避免上一轮数字被带回。
+					ckpt.Stats = CheckpointStats{}
 					hasResumeState := len(ckpt.PrefixState) > 0 || len(ckpt.MultipartUploads) > 0 || len(ckpt.SrcDelayDel) > 0 || len(ckpt.DstDelayDel) > 0
 					if hasResumeState {
 						checkpoint = ckpt
@@ -3406,23 +3444,6 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 				}
 			}
 		}()
-	}
-
-	if checkpoint != nil {
-		copied.SetCurrent(checkpoint.Stats.Copied)
-		copiedBytes.SetCurrent(checkpoint.Stats.CopiedBytes)
-		if checked != nil {
-			checked.SetCurrent(checkpoint.Stats.Checked)
-			checkedBytes.SetCurrent(checkpoint.Stats.CheckedBytes)
-		}
-		if deleted != nil {
-			deleted.SetCurrent(checkpoint.Stats.Deleted)
-		}
-		skipped.SetCurrent(checkpoint.Stats.Skipped)
-		skippedBytes.SetCurrent(checkpoint.Stats.SkippedBytes)
-		// Restore handled bar: total = current = checkpoint value (scanned = handled)
-		handled.SetTotal(checkpoint.Stats.Handled)
-		handled.SetCurrent(checkpoint.Stats.Handled)
 	}
 
 	if checkpointMgr != nil {
@@ -3730,9 +3751,10 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	// abortSync 在 producer / manager 提前失败时收尾。
 	// 直接 return 会跳过 syncExitFunc()：StartJob 建的那行 job 会永远停在 running，
 	// 异步明细队列里已写的记录也不会 flush，lost 对象也不会落库。
-	// 这里**不能** close(tasks)：producer 出错时它派生的 listing goroutine 可能还在往
-	// tasks 发送，向已关闭 channel 发送会 panic；worker 泄漏到进程退出即可
-	// （与 --max-failure 路径的处理方式一致）。
+	// startProducer/startSingleProducer 返回错误前已排空 listing 流并等齐子 prefix
+	// goroutine；produceFromList / restoreFromCheckpoint 也会等齐各自 goroutine。
+	// 因此此时没有发送方还在向 tasks 写入：关闭 tasks 让 worker 正常退出，并等
+	// worker 完成后才做 DB/checkpoint 收尾，避免收尾与 worker 并发、也避免 goroutine 泄漏。
 	abortSync := func(cause error) error {
 		abortErr = cause
 		logger.Errorf("Aborting sync: %v", cause)
@@ -3754,6 +3776,8 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		if checkpointMgr != nil {
 			checkpointMgr.Stop()
 		}
+		close(tasks)
+		wg.Wait()
 		if exitErr := syncExitFunc(); exitErr != nil {
 			logger.Warnf("Failed to finalize the aborted run: %v", exitErr)
 		}

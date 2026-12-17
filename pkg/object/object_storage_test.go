@@ -1099,6 +1099,41 @@ func TestListAllWithDelimiterDeepStart(t *testing.T) {
 	}
 }
 
+// TestListAllWithDelimiterInclusiveEnd 验证基于 delimiter 的文件系统 listing 与
+// 其他后端 / --scan 一样，把 --end 当作包含边界（upstream 语义：last KEY to sync）。
+// 之前用 key >= end 会让 file 源少同步 end 指定的最后一个对象，而 S3 直连 listing
+// 的 key > end 是包含的，导致同一对 --start/--end 在不同后端结果不一致。
+func TestListAllWithDelimiterInclusiveEnd(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir() + "/"
+	s, err := CreateStorage("file", root, "", "", "")
+	if err != nil {
+		t.Fatalf("create storage: %s", err)
+	}
+	for _, key := range []string{"a/b/1", "a/b/2", "a/b/3", "z"} {
+		if err := s.Put(ctx, key, bytes.NewReader([]byte(key))); err != nil {
+			t.Fatalf("put %s: %s", key, err)
+		}
+	}
+	ch, err := ListAllWithDelimiter(ctx, s, "", "", "a/b/2", true)
+	if err != nil {
+		t.Fatalf("list all with delimiter: %s", err)
+	}
+	var got []string
+	for obj := range ch {
+		if obj == nil {
+			t.Fatal("list all with delimiter returned nil object")
+		}
+		got = append(got, obj.Key())
+	}
+	// ListAllWithDelimiter 会把目录条目一并送出（调用方负责跳过）；关键断言是
+	// end 指定的 a/b/2 必须包含在结果中、而 a/b/3 不能出现。
+	want := []string{"", "a/", "a/b/", "a/b/1", "a/b/2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("--end must be inclusive: got %q, want %q", got, want)
+	}
+}
+
 func TestEtcd(t *testing.T) { //skip mutate
 	if os.Getenv("ETCD_ADDR") == "" {
 		t.SkipNow()

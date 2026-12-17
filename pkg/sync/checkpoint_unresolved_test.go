@@ -93,6 +93,17 @@ func TestCheckpointResumeKeepsSrcUpdatedAlert(t *testing.T) {
 	if n := atomic.LoadInt64(&gateSrcUpdatedCount); n != 1 {
 		t.Fatalf("resumed run gateSrcUpdatedCount = %d, want 1 (alert must survive resume)", n)
 	}
+	// 续跑计数按本轮实际处理对象统计：a.txt 重判 + c.txt 续传 = 2，而不是把
+	// 第一轮 restored 的计数再累加一次（曾出现 Found: 4, skipped: 2）。
+	if got := handled.GetTotal(); got != 2 {
+		t.Errorf("resumed run Found = %d, want 2", got)
+	}
+	if got := skipped.Current(); got != 1 {
+		t.Errorf("resumed run skipped = %d, want 1", got)
+	}
+	if got := copied.Current(); got != 1 {
+		t.Errorf("resumed run copied = %d, want 1", got)
+	}
 	if !strings.Contains(err2.Error(), "src_updated") && !strings.Contains(err2.Error(), "mtime change") {
 		t.Fatalf("resumed run error should mention src_updated, got: %v", err2)
 	}

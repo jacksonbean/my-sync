@@ -3,6 +3,8 @@
 ## —— 文件目录到 S3 的持续同步、内容变更识别与逐次可追溯审计
 
 > **适用版本**：sync-only fork，基于 `44d9756`（功能与实测基线 `0358fd7`，2026-12-15）
+> **2026-12-17 更新**：`--check-all` 与 `--update` 改为启动直接报错；file 源 `--end` 改为包含边界；
+> checkpoint 续跑计数按本轮重新统计。
 > **目标读者**：负责数据迁移、日常同步与审计的交付/运维/应用团队
 > **关联文档**：[README](README.md)（完整参数与数据表详解）、[迁移方案与实测记录](juicefs-s3-migration-plan.md)（2026-12-15 全量测试实录）
 
@@ -60,7 +62,7 @@
 
 - **日常增量**：未变对象不发目标端 Head，只做两端 listing + 批量查 gate；变化的才 Head/上传/回读。
 - **内容变化**：mtime 变了（新/旧）→ 第二层实时 Head 裁决；mtime 没变但 size 变了 → `src_updated` 告警不覆盖；
-  mtime+size 都没变 → 仍可能漏，用 **`--check-all`（不要同时加 `--update`）** 定期兜底。
+  mtime+size 都没变 → 仍可能漏，用 **`--check-all`（与 `--update` 互斥，启动报错）** 定期兜底。
 - **可追溯**：`--db` 写 job + 每对象明细，gate 表保存每个 key 的上次成功基线；`--scan` 可做零 Head 对比审计。
 
 ---
@@ -281,7 +283,7 @@ SELECT source_key, error_msg FROM juicefs_sync.objects_<job_id> WHERE status = '
 | 参数 | 作用 | 注意 |
 |---|---|---|
 | `--check-new` | 本次新上传的对象传后回读 CRC32 校验 | 建议常开；只对本次复制对象生效 |
-| `--check-all` | 全部对象内容校验，发现同大小同 mtime 差异并重传 | **自动关闭本轮 gate**；**不要与 `--update` 同用**（dst 更新会先被跳过，实测 2 个差异全漏） |
+| `--check-all` | 全部对象内容校验，发现同大小同 mtime 差异并重传 | **自动关闭本轮 gate**；**与 `--update` 互斥（启动报错）**（旧版 dst 更新会先被跳过，实测 2 个差异全漏） |
 | `--check-change` | 复制后确认源对象在传输期间没变；`--flatten` 也支持 | 传输中源被 touch/改写会记 failed |
 | `--force-update` | 无条件复制并覆盖目标端 | 代价最大，可能覆盖应用新数据；只对确认的清单使用 |
 
@@ -367,7 +369,7 @@ Windows 路径用 `C:/data/mydir/` 或 `C:\data\mydir\` 均可（S3 DST 同样�
 ### 4.4 定期全量内容校验（兜底盲区）
 
 ```bash
-# 推荐带 --db 留明细；--check-all 自动关闭本轮 gate（不写 gate 表）；不要 --update
+# 推荐带 --db 留明细；--check-all 自动关闭本轮 gate（不写 gate 表）；不要同时加 --update（启动报错）
 ./juicefs sync --db "mysql://syncuser:syncpass@dbhost:3306/sync_jobs" \
   --db-record-status copied,skipped,failed --check-all -p 20 --no-https \
   /data/mydir/ s3://mybucket/prefix/
@@ -377,7 +379,7 @@ Windows 路径用 `C:/data/mydir/` 或 `C:\data\mydir\` 均可（S3 DST 同样�
 ```
 
 - 适合抓“同大小且 mtime 未变”的原地改写；会逐对象读两端比对并重传差异。
-- **不要加 `--update`**：实测 `--check-all --update` 时目标端更新对象会先被普通分支跳过，`checked: 0`，差异全漏。
+- **不能加 `--update`**（启动报错）：修复前实测 `--check-all --update` 时目标端更新对象会先被普通分支跳过，`checked: 0`，差异全漏。
 - 与 `--gate=on` 互斥（启动报错）；与 `--db` 可共存（只写明细，不写 gate）。
 - `--force-update` 可全量覆盖，但代价最大，且会覆盖目标端应用新写入的数据。
 
@@ -463,7 +465,7 @@ mysql -h dbhost -u syncuser -p -N -e \
 | 新增一个文件 | 新 key 上传；无需第二层 Head |
 | 删除一个源文件 | 默认 `extra: 1`，目标端不删；只有 `--delete-dst` 才删 |
 | 保留 mtime 但改 size | `src-updated: 1`、退出码非 0、目标端未覆盖；gate `src_updated` |
-| 同大小 + 保留 mtime 改内容 | 普通增量 GateSkip；`--check-all`（不带 `--update`）能发现并重传 |
+| 同大小 + 保留 mtime 改内容 | 普通增量 GateSkip；`--check-all`（与 `--update` 互斥）能发现并重传 |
 | 每次运行的追溯 | `sync_jobs` 和 `objects_<job_id>` 查询能对应上本次文件清单与失败原因 |
 | 中断/信号 | job 不残留 running；断点或原命令可继续 |
 
@@ -477,7 +479,7 @@ mysql -h dbhost -u syncuser -p -N -e \
 - 5 项变异：`copied: 3, skipped: 27, extra: 1`；trace `HeadObject: 2, PutObject: 3, GetObject: 3`（仅 changed-existing 2 次 Head）。
 - `src_updated`：size 改 5000 保持 mtime → exit 1 不复制；改回 4096 保持 mtime → **仍 exit 1、仍不复制**；`--files-from --force-update` 后恢复 success。
 - 源 mtime 变旧：仅 1 次 Head（该对象），第二层跳过，gate 变 `skipped`。
-- `--check-all --db`：抓出 2 个同大小同 mtime 差异并重传；gate 表未写；`--gate=on --check-all` FATAL；`--check-all --update` 实测 0 个 checked（2 个差异全漏）。
+- `--check-all --db`：抓出 2 个同大小同 mtime 差异并重传；gate 表未写；`--gate=on --check-all` FATAL；修复前 `--check-all --update` 实测 0 个 checked（2 个差异全漏；现在该组合启动直接报错）。
 - checkpoint unresolved：跨续跑持续重判；`--dry` 前后 checkpoint sha256 一致；`--files-from` 精确 key 续跑只同步 a，不展开 ab/abc。
 - SIGTERM（无 checkpoint，带 `--db`）：exit 143，job failed、end_time 有值。
 - `--flatten --check-change`：传输中 touch 源 → failed（`changed during sync`）。
@@ -491,13 +493,13 @@ mysql -h dbhost -u syncuser -p -N -e \
 ### 6.1 mtime 与 update 参数的边界
 
 - **同一秒内改写且大小不变**：mtime 按秒截断后与旧值相同、size 没变 → 第一层 `GateSkip`，不会有 Head/复制
-  （已知盲区；只能 `--check-all`，且不能带 `--update`）。
+  （已知盲区；只能 `--check-all` 兜底，且与 `--update` 互斥）。
 - **源 mtime 变旧**（旧备份恢复）→ 进入第二层 Head，`dst.mtime >= src.mtime` 会保护跳过，gate 记 `skipped`。
 - **`--update`**：
   - gate 生效时**不参与**同 key 决策；加不加结果一样。日常命令不要写。
   - 无 gate（无 `--db` / `--gate=off` / 初始化降级）时，它只是 mtime 规则：目标端存在时 `src.mtime > dst.mtime`
     才复制；相等/更旧跳过；**不是内容变化检测**。
-  - `--check-all` 自动关 gate 后，**严禁与 `--update` 同用**（否则目标端更新对象在进入校验前被跳过）。
+  - `--check-all` 自动关 gate 后，**与 `--update` 互斥（启动报错）**（旧版会因目标端更新对象在进入校验前被跳过）。
 - **`--check-new`** 只校验本次复制的对象；**`--check-change`** 只检查复制期间源是否变化；
   **`--check-all`** 才是全量内容校验，代价高，定期做。
 
@@ -524,8 +526,8 @@ mysql -h dbhost -u syncuser -p -N -e \
 - checkpoint 文件含配置哈希：改 `--check-all`/`--check-new`/`--files-from` 内容/`--preserve-meta` 等会换文件；
   旧文件可能残留目标桶计为 `extra`；成功后自动删除；本地 `--checkpoint-file` 同样自动清理。
 - `--files-from`：缺失 key 忽略；其他 Head/复制/Scanner 错误计入 failed 或直接失败；精确 key 不展开前缀。
-- `--list-threads > 1` 与 `--start/--end`：自动退回单线程 listing；**file 后端 `--end` 是排他上界**
-  （`--end dirA/fileA13.txt` 包含 `fileA12`；写范围给下一个 key）；`--list-threads` 的 listing 错误会让运行失败。
+- `--list-threads > 1` 与 `--start/--end`：自动退回单线程 listing；**file 后端 `--end` 为包含上界**
+  （2026-12-17 修复，与对象存储一致；`--end dirA/fileA12.txt` 包含 `fileA12`）；`--list-threads` 的 listing 错误会让运行失败。
 - `--scan`/`--scan-single` 默认跳过目录条目（与正常同步 `--dirs=false` 一致），不会把目录误报 missing。
 - 旧参数 `--delete-src`/`--perms`/`--double-check`/`--fix-meta`/`--gate-table`/`--retry-failed` 已移除，旧脚本请清理。
 - `sync_jobs.start_time` 仅秒精度：同一秒两次运行排序可能撞，**按 `id` 排序**取最新。
@@ -542,7 +544,7 @@ mysql -h dbhost -u syncuser -p -N -e \
 | `--db-record-status copied,skipped,failed` | 正常同步明细记录的状态（默认 `copied,failed`）；`src_updated`/`dst_missing` 始终记录 |
 | `--gate auto\|on\|off` | 两层 gate 模式：默认 auto 随 `--db` 启用；`--check-all` 自动关闭；`on` 与 `--check-all` 互斥 |
 | `--check-new` | 本次新传对象回读 CRC32 校验（建议常开） |
-| `--check-all` | 全量内容校验；自动关闭本轮 gate；**不要与 `--update` 同用** |
+| `--check-all` | 全量内容校验；自动关闭本轮 gate；**与 `--update` 互斥（启动报错）** |
 | `--check-change` | 传输后确认源未变化（flatten 也支持） |
 | `--enable-checkpoint` / `--checkpoint-file DIR` | 断点续传；本地断点目录 |
 | `--checkpoint-force-reset` | 丢弃旧断点从头开始 |
@@ -609,7 +611,7 @@ A：按 3.3 的表判断：普通编辑（mtime 变新）→ 第二层 Head 后�
 
 **Q3：`--update` 还需要吗？**
 A：gate 生效时不需要，它不参与同 key 决策。它只按 mtime 判断（源比目标新才复制，相等/更旧跳过），
-**不是“内容变了就复制”**；只在无 gate 的普通分支有效。`--check-all` 时也**不要**带 `--update`。
+**不是“内容变了就复制”**；只在无 gate 的普通分支有效。`--check-all` 时也**与 `--update` 互斥（启动报错）**。
 
 **Q4：怎么查“这次同步了哪些文件”？**
 A：`--db` 下查 `sync_jobs.sync_jobs` 找 job，再查 `juicefs_sync.objects_<job_id>`；成功列表 `WHERE status='copied'`，

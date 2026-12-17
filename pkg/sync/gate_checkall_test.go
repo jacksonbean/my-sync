@@ -76,3 +76,26 @@ func TestCheckAllRejectsGateOn(t *testing.T) {
 		t.Fatalf("--gate=on with --check-all should fail with a clear error, got %v", err)
 	}
 }
+
+// TestCheckAllRejectsUpdate 验证 --check-all 与 --update 不能在同一个任务里混用：
+// --check-all 会自动关闭 gate，而 --update 的普通分支会在目标端较新时先跳过对象，
+// 根本不进入 checksum 校验。现在必须在启动阶段直接报错，而不是“校验看起来成功但漏检”。
+func TestCheckAllRejectsUpdate(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dst, _ := object.CreateStorage("mem", "", "", "", "")
+	if err := src.Put(ctx, "a.txt", bytes.NewReader([]byte("source-content"))); err != nil {
+		t.Fatalf("put src: %s", err)
+	}
+	if err := dst.Put(ctx, "a.txt", bytes.NewReader([]byte("dsta-newer-content"))); err != nil {
+		t.Fatalf("put dst: %s", err)
+	}
+
+	cfg := &Config{Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, CheckAll: true, Update: true}
+	err := Sync(src, dst, cfg)
+	if err == nil || !strings.Contains(err.Error(), "--check-all") || !strings.Contains(err.Error(), "--update") {
+		t.Fatalf("--check-all with --update should fail with a clear error, got %v", err)
+	}
+	if got := readAll(t, dst, "a.txt"); got != "dsta-newer-content" {
+		t.Fatalf("rejected run must not modify the destination, got %q", got)
+	}
+}

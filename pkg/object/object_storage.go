@@ -274,7 +274,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			go func(c int) {
 				for i := c; i < len(entries); i += concurrent {
 					key := entries[i].Key()
-					if end != "" && key >= end {
+					if end != "" && key > end {
 						break
 					}
 					if key < start && !strings.HasPrefix(start, key) {
@@ -301,7 +301,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 
 		for i, e := range entries {
 			key := e.Key()
-			if end != "" && key >= end {
+			if end != "" && key > end {
 				return nil
 			}
 			if key >= start {

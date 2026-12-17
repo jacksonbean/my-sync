@@ -96,7 +96,7 @@ flowchart TD
     DEG --> CK
 
     CK{"--enable-checkpoint ?"}
-    CK -- "是" --> CK1["CheckpointManager<br/>--checkpoint-force-reset → 删旧断点重来<br/>否则 Load + ValidateConfig（配置哈希不符则重来）<br/>恢复 prefix 状态 / pending / failed / multipart / delay-del / 计数器"]
+    CK -- "是" --> CK1["CheckpointManager<br/>--checkpoint-force-reset → 删旧断点重来<br/>否则 Load + ValidateConfig（配置哈希不符则重来）<br/>恢复 prefix 状态 / pending / failed / multipart / delay-del<br/>本轮计数从 0 重新统计"]
     CK -- "否" --> SRC
     CK1 --> SRC
 
@@ -255,7 +255,7 @@ flowchart TD
 | 目标端存在 + `--ignore-existing` | 跳过（不比较大小/mtime） |
 | 目标端存在 + `--force-update` | 复制并覆盖 |
 | 目标端存在 + `--update` 且 `src.mtime > dst.mtime` | 复制 |
-| 目标端存在 + `--update` 且 `src.mtime <= dst.mtime` | 跳过（保护目标端新数据；相等时若同时开 `--check-all` 才进入校验） |
+| 目标端存在 + `--update` 且 `src.mtime <= dst.mtime` | 跳过（保护目标端新数据） |
 | 目标端存在 + 未开 `--update` 且 size 不同 | 复制 |
 | 目标端存在 + 未开 `--update` 且 size 相同 | 先看 `--check-all`：开启则校验，否则跳过 |
 | 目标端多余 + `--delete-dst` | 删除文件（投递 `markDeleteDst`）；目录进 `dstDelayDel` 延迟删除队列 |
@@ -278,9 +278,9 @@ flowchart TD
   第二层本来就以 `dst.mtime >= src.mtime` 跳过、保护目标端新数据，`--update` 加不加结果一样。
   `--update` 只在 gate 未生效的路径（没给 `--db`、`--gate=off`、初始化降级、
   `--check-all` 自动关闭 gate、`--flatten` 等）恢复旧语义。
-- **`--check-all` 与 `--update` 同用时注意**：`--check-all` 会自动关闭 gate、回到普通分支；
-  若目标端更新，普通分支会在 CheckAll 之前直接跳过该对象，不会做内容校验。
-  需要全量校验时不要同时开 `--update`。
+- **`--check-all` 与 `--update` 互斥（启动报错）**：`--check-all` 会自动关闭 gate、回到普通分支；
+  若再开 `--update`，目标端更新的对象会在进入 checksum 校验前被跳过，可能漏检。
+  现在 `Sync()` 入口直接拒绝该组合并返回错误，需要全量校验时不要同时开 `--update`。
 
 ### gate 是什么，为什么分两层
 
@@ -661,7 +661,7 @@ mtime/size 替换 listing 快照里的 `dstObj`。Head 返回不存在时按目�
 | `--inplace` | false | 直接写目标文件（跳过临时文件 + rename） |
 | `--delete-src-after` | false | 处理成功后删除源对象 |
 | `--delete-dst` | false | 删除目标端多余对象 |
-| `--check-all` | false | CRC32C 校验所有文件完整性；会自动关闭本轮两层 gate，走无门卫校验逻辑（`--gate=on` 时直接报错）。**不要与 `--update` 同用**：目标端更新时普通分支会先跳过该对象，不会校验 |
+| `--check-all` | false | CRC32C 校验所有文件完整性；会自动关闭本轮两层 gate，走无门卫校验逻辑（`--gate=on` 时直接报错）。**与 `--update` 互斥（启动报错）**：旧版目标端更新时普通分支会先跳过该对象、不做校验 |
 | `--check-new` | false | 校验新复制文件的完整性 |
 | `--check-change` | false | 校验源文件同步期间是否变化（`--flatten` 模式同样生效） |
 | `--max-failure` | -1 | 失败 N 次后中止（-1 不限） |
@@ -1804,8 +1804,9 @@ cp juicefs README.md "dist/$NAME/"
 - `getSrcMeta` 改用 `headWithRetry`（3 次）且不再吞错：源端 Head 重试后仍失败 → 对象记 `failed`，
   不再「静默不带元数据地复制成功」；源对象消失仍返回 `utils.ErrSkipped`，原语义不变。
 - `startManager` / producer 出错不再直接 `return err`：先走 `syncExitFunc()`（job 记 failed、
-  不删 checkpoint），避免 job 永久停在 running。刻意**不** `close(tasks)`——
-  producer 派生的 listing goroutine 可能还在发送，关闭会 panic。
+  不删 checkpoint），避免 job 永久停在 running。2026-12-17 起，producer 出错返回前会排空
+  listing 流并等齐子 prefix goroutine；`abortSync` 随后 `close(tasks)` + `wg.Wait()` 等 worker
+  退出，既避免 panic，也消除 worker / 分发 / filter goroutine 泄漏。
 - `scan` / `scan-single` / `scan-CSV` 应用与 sync 相同的过滤规则（`modeRules(config)` +
   `config.Start/End`），修掉「扫描结果里出现本该被排除的对象」；flatten 的 rules 兜底同源。
 - `scanOnly` 的 CSV 去掉 `content_type` 列：带不带 `--db` 表头现在一致（5 列）。
@@ -1847,6 +1848,25 @@ cp juicefs README.md "dist/$NAME/"
   记录故意保持上次成功同步的 `source_mtime`/`source_size`，让告警持续到问题被解决——
   改写成当前值的话下一轮会判 `GateSkip`，这批 key 就被静默遗忘了。
   残留盲区（mtime 与 size 都未变）见 [已知限制](#已知限制)。
+
+### 2026-12-17 修复
+
+- **`--check-all` 与 `--update` 改为启动直接拒绝**：两者同用会让目标端更新对象在 checksum
+  校验前被 `--update` 跳过，导致“全量校验”漏检。现在 `Sync()` 入口报错（含两个参数名），
+  不再依赖文档提醒；`--check-all` 与 `--force-update` 仍可同用。
+- **file 源 `--end` 边界统一为包含**：`ListAllWithDelimiter` 两处 `key >= end` 改为 `key > end`，
+  与 `listAll` / S3 源 / `--scan` 的 `end` 语义一致（upstream 语义：last KEY to sync）。
+  此前 file 源会漏掉 `--end` 指定的最后一个对象。
+- **checkpoint 续跑不再回填上一轮计数**：`Found`、`skipped`、`copied` 等按本轮实际处理对象统计，
+  修掉续跑时 unresolved/pending/failed 重判导致的重复累计（如 2 个对象显示 `Found: 4`）。
+  checkpoint 仍恢复 prefix/pending/failed/multipart 等待办状态；旧 `Stats` 在加载时清零。
+- **`--list-threads > 1` 出错 abort 不再泄漏 goroutine**：producer 提前返回时排空 listing 流、
+  等待子 prefix goroutine；`abortSync` 关闭 `tasks` 并等待 worker 退出后再做 job/DB 收尾。
+  单测 `pkg/sync/hierarchical_listing_leak_test.go` 检查 worker / listCommonPrefix /
+  startProducer / filter 等 goroutine 均已退出。
+- 相关回归：`TestCheckAllRejectsUpdate`、`TestListAllWithDelimiterInclusiveEnd`、
+  `TestFileSourceEndInclusive`、`TestCheckpointResumeKeepsSrcUpdatedAlert`（新增计数断言）、
+  `TestHierarchicalListingSuccess`、`TestHierarchicalListingErrorDoesNotLeakWorkers`。
 
 ### 历史修复摘记（2026-06 审查）
 

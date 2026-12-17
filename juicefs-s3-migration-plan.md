@@ -4,6 +4,9 @@
 > **本版基于 `0358fd7`（主修复提交 `e9bf937` + 实测补丁 `0358fd7`）于 2026-12-15 重新实测**，
 > 取代 2026-12-11 版。**本机 macOS + 隔离 MySQL 26.10（13310）+ MinIO（19010）实际跑通**，
 > 测试实录与环境见[附录 A](#附录-a本机实测实录2026-12-15)。
+> **2026-12-17 更新**：文中“`--check-all --update` 漏检”为修复前实测；现该组合在 `Sync()` 入口
+> 直接报错。file 源 `--end` 已改为包含边界；checkpoint 续跑计数改按本轮重新统计；
+> 层级 listing 出错 abort 的 goroutine 泄漏已修复。历史叙述保留作问题背景。
 >
 > **部署形态：`juicefs.exe` 跑在 Windows 本机，源是本地目录（NTFS）**，目标为 S3 兼容存储。
 > Windows 特有的前提修正、编译方式与边界见 [7.5 Windows 源端](#75-windows-源端)。
@@ -16,11 +19,11 @@
 | # | 旧版说法 / 旧行为 | 本版实际情况（本次实测确认） | 影响 |
 |---|---|---|---|
 | 1 | 日常增量要加 `--update`，靠 mtime 判断 | **gate 生效时 `--update` 完全不参与同 key 决策**：两层 gate 接管；第二层本来就用 `dst.mtime >= src.mtime` 跳过、保护目标端新数据。新命令去掉 `--update`；它只在无 gate 的普通分支（无 `--db` / `--gate=off` / `--check-all` 自动关 gate / `--flatten`）里按旧语义生效 | 日常命令简化；不要再把 `--update` 当安全开关 |
-| 2 | `--check-all` 会被 gate 的 GateSkip 跳过 | `--check-all` **自动关闭本轮两层 gate**，走无门卫校验；**实测带 `--db` 抓到 2 个同大小同 mtime 差异并重传，gate 表未被写**；`--gate=on + --check-all` 直接报错；`--check-all --update` 会在普通分支先跳过（见 2.3） | 兜底恢复；必须去掉 `--update` 再跑 check-all |
+| 2 | `--check-all` 会被 gate 的 GateSkip 跳过 | `--check-all` **自动关闭本轮两层 gate**，走无门卫校验；**实测带 `--db` 抓到 2 个同大小同 mtime 差异并重传，gate 表未被写**；`--gate=on + --check-all` 直接报错；修复前 `--check-all --update` 会在普通分支先跳过（见 2.3）。**2026-12-17 起该组合启动直接报错** | 兜底恢复；必须去掉 `--update` 再跑 check-all |
 | 3 | `src_updated` 只看 size 变化 | `src_updated` 即使 size 回到旧 baseline 也**继续告警/非 0 退出**（不发 Head、不复制）；源 mtime **变旧**不再当作“未变”，会进入第二层实时 Head（实测 `skipped` 记录） | 见 2.6；不能靠“再跑一次”自动清告警 |
 | 4 | checkpoint 续跑可能漏掉 `src_updated` / `dst_missing` | checkpoint 持久化 `unresolved_keys`；续跑前显式重判，仍有告警则继续保留；`--files-from` 精确 key 不再被当 prefix 展开；`--dry` 不读写删 checkpoint | 见 2.7 与附录 A |
 | 5 | `--files-from` 目录项/错误处理不明确 | 支持 `dir/` 目录前缀与精确 key；单个 key 的 Head/复制错误计入 `failed`；Scanner 读取错误让命令失败；缺失 key 仍忽略 | 见 2.8 |
-| 6 | `--list-threads > 1` 的问题 | 层级 listing 错误不再静默成功；`--start/--end` 自动退回单线程 listing。**实测 `file` 源的 `--end` 是排他上界**（`--end dirA/fileA13` 才包含 `fileA12`） | 见 2.8；范围命令注意闭开区间 |
+| 6 | `--list-threads > 1` 的问题 | 层级 listing 错误不再静默成功；`--start/--end` 自动退回单线程 listing。修复前实测 `file` 源的 `--end` 是排他上界；**2026-12-17 起已改为包含边界** | 见 2.8；范围命令与对象存储一致 |
 | 7 | flatten 不支持 `--check-change`；各模式收尾不完整 | `--flatten --check-change` 生效（传输中改源 → failed）；信号收尾不再依赖 checkpoint；scan/scan-single/flatten 出错也 Close+EndJob(failed)；AsyncDbService 丢明细会报错 | 见 2.4 / 2.8 |
 | 8 | `--db` 可与 worker/manager 混用 | **`--db` 与 `--worker`/`--manager` 启动即报错**（各自建 job 会矛盾）；`--worker` 仍可在无 `--db` 时使用 | 多节点方案不能带审计 DB |
 | 9 | 测试遗漏 | 实测额外发现并修复两处：`--scan` 把目录条目算成 `missing`；`--checkpoint-file` 无 checkpoint 可删时打 warning（`0358fd7`） | 见附录 A.13 / A.9 |
@@ -239,9 +242,9 @@ trace 只有它 1 次 `HeadObject`，第二层以 `dst.mtime >= src.mtime` 跳�
 - **`--list-threads > 1` 与 `--start/--end`**
   - 层级 listing 的 `store.List` 错误通过 nil 哨兵传到 produce → 运行失败，不再只打 ERROR 后成功。
   - 使用 `--start`/`--end` 时自动退回单线程 listing，保证范围精确；实测 `--list-threads 4 --list-depth 2` 正常全量/增量。
-  - **file 后端 `--end` 是排他上界**：`--start dirA/fileA11.txt --end dirA/fileA13.txt` 包含
-    `fileA11`/`fileA12`，不含 `fileA13`；`--end dirA/fileA12.txt` 只含 `fileA11`（`--list-threads 1` 与 4 结果一致）。
-    用 file 源写范围时给“下一个 key”作为 `--end`（对象存储后端的 ListAll 行为可能不同，先用 `--list-threads 1` 小范围核对）。
+  - **file 后端 `--end` 已统一为包含上界**（2026-12-17 修复）：`--start dirA/fileA11.txt --end dirA/fileA12.txt`
+    包含 `fileA11`/`fileA12`；`--end dirA/fileA13.txt` 包含到 `fileA13`（`--list-threads 1` 与 4 结果一致，
+    与对象存储 / `--scan` 的 `end` 语义一致）。修复前为排他上界（当时需要把下一个 key 作为 `--end`）。
 - **`--flatten`**
   - 按 basename 平铺；`--check-change` 生效；`--links` / `--inplace` 在 flatten 下目前忽略；
   - `--flatten` 与 `--delete-dst`/`--check-all`/`--check-new`/`--scan`/`--dirs`/`--worker`/
@@ -477,7 +480,7 @@ grep "Gate records:" /opt/juicefs/logs/sync-incr-xxx.log
 | 想确认两端一致 | `--scan --db ...`（零 Head 归并；目录条目已修复，不再计 missing） |
 | 源 mtime 变旧（恢复旧备份） | 会进第二层 Head 被 dst.mtime 保护跳过（gate 变 skipped）；不是漏传，确认后再补 |
 | `--files-from` 报 token too long / 读取错误 | 检查清单行长度/权限；exit 非 0，不完整清单不会当成功 |
-| `--list-threads > 1` 搭配范围 | 自动退回单线程；file 源 `--end` 排他，给下一个 key 作 end |
+| `--list-threads > 1` 搭配范围 | 自动退回单线程；file 源 `--end` 为包含上界（2026-12-17 修复） |
 | 想推倒重来 | `--checkpoint-force-reset` |
 | S3 端清理历史文件 | 手动删；同步不会自动删（除非 `--delete-dst`），也不会误传回去 |
 
@@ -502,9 +505,9 @@ grep "Gate records:" /opt/juicefs/logs/sync-incr-xxx.log
    成功完成后若本来无 checkpoint，现在不再报删除 warning。
 8. **明细表不自动清理**：每次新建 `objects_<job_id>`，需定期归档/清理；**不要删 gate 表**。
 9. **FATAL 退出的 job 正确记 `failed` 并写 `end_time`**，但空 `objects_` 明细表仍会留下。
-10. **`--check-all` + `--gate=on` 互斥**；`--check-all` 自动关 gate；**不要和 `--update` 同用**。
+10. **`--check-all` + `--gate=on` 互斥**；`--check-all` 自动关 gate；**`--check-all` + `--update` 启动报错**（2026-12-17 修复）。
 11. **`--db` 与 `--worker`/`--manager` 互斥**（启动 FATAL）；多节点同步不要依赖 DB 审计/gate。
-12. **`--list-threads > 1` 与 `--start/--end`**：自动退回单线程；file 源 `--end` 为排他上界；
+12. **`--list-threads > 1` 与 `--start/--end`**：自动退回单线程；file 源 `--end` 为包含上界（2026-12-17 修复）；
     层级 listing 错误会失败（不再静默成功）。
 13. **`--files-from`**：精确 key 不展开；支持目录前缀；Head/读取/Scanner 错误计入 failed/退出非 0；
     不存在的 key 忽略。
@@ -794,7 +797,7 @@ Found: 31, skipped: 30 (117.80 KiB), copied: 0, extra: 1, checked: 0, failed: 0
 隐藏差异探针：`dirA/fileA12.txt`（Run2 已变，gate success）和 `dirA/fileA14.txt`
 （本次同大小改内容 + 恢复旧 mtime）。两者目标端都仍是旧内容；gate 行 `updated_at` 在 `12:08:26`。
 
-**Run 3a — 带 `--db` + `--check-all --update`（确认坑）**
+**Run 3a — 带 `--db` + `--check-all --update`（修复前实测，确认坑；现在启动直接报错）**
 
 ```
 Two-layer gate disabled by --check-all; running without gate ...
@@ -843,7 +846,7 @@ Found: 31, skipped: 29 (113.80 KiB), copied: 1 (4.00 KiB), extra: 1 (4.00 KiB), 
   无变更再跑：`Found: 30, skipped: 30, copied: 0`，exit 0。
 - 范围（`--start dirA/fileA11.txt --end dirA/fileA12.txt`，新前缀 `range/`，list-threads 4）：
   `Found: 1, copied: 1`，目标只有 `fileA11.txt`；用 `--list-threads 1` 重跑同样只有 1。
-  → **file 后端 `--end` 是排他上界**。
+  → **file 后端 `--end` 是排他上界（2026-12-17 已修复为包含上界）**。
 - 将 `--end` 改为 `dirA/fileA13.txt`（新前缀 `range2/`，list-threads 4）：`Found: 2, copied: 2`，
   目标正好 `dirA/fileA11.txt`、`dirA/fileA12.txt`。
 - 结论：`--list-threads > 1` 与 `--start/--end` 同用自动退回单线程，范围正确；写范围时给下一个 key 作 end。
