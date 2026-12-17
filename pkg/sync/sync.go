@@ -367,7 +367,7 @@ func formatSize(bytes int64) string {
 	return fmt.Sprintf("%.2f %siB", v, units[z])
 }
 
-func listAll(store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool) (<-chan object.Object, error) {
+func listAll(lctx context.Context, store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool) (<-chan object.Object, error) {
 	startTime := time.Now()
 	logger.Debugf("Iterating objects from %s with prefix %s start %q", store, prefix, start)
 
@@ -379,13 +379,13 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 	// As the result of object storage's List method doesn't include the marker key,
 	// we try List the marker key separately.
 	if includeStart && start != "" && strings.HasPrefix(start, prefix) {
-		if obj, err := store.Head(ctx, start); err == nil {
+		if obj, err := store.Head(lctx, start); err == nil {
 			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
 			out <- obj
 		}
 	}
 
-	if ch, err := store.ListAll(ctx, prefix, start, followLink); err == nil {
+	if ch, err := store.ListAll(lctx, prefix, start, followLink); err == nil {
 		go func() {
 			defer close(out)
 			for obj := range ch {
@@ -394,7 +394,7 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 				}
 				select {
 				case out <- obj:
-				case <-ctx.Done():
+				case <-lctx.Done():
 					return
 				}
 			}
@@ -407,9 +407,9 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 	marker := start
 	logger.Debugf("Listing objects from %s marker %q", store, marker)
 
-	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
+	objs, hasMore, nextToken, err := store.List(lctx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, utils.ErrNotSUP) {
-		return object.ListAllWithDelimiter(ctx, store, prefix, start, end, followLink)
+		return object.ListAllWithDelimiter(lctx, store, prefix, start, end, followLink)
 	}
 	if err != nil {
 		logger.Errorf("Can't list %s: %s", store, err.Error())
@@ -428,7 +428,7 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 					logger.Errorf("The keys are out of order: marker %q, last %q current %q", marker, lastkey, key)
 					select {
 					case out <- nil:
-					case <-ctx.Done():
+					case <-lctx.Done():
 						return
 					}
 					break END
@@ -439,7 +439,7 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 				lastkey = key
 				select {
 				case out <- obj:
-				case <-ctx.Done():
+				case <-lctx.Done():
 					return
 				}
 				first = false
@@ -452,22 +452,25 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 			startTime = time.Now()
 			logger.Debugf("Continue listing objects from %s marker %q", store, marker)
 			var nextToken2 string
-			objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+			objs, hasMore, nextToken2, err = store.List(lctx, prefix, marker, nextToken, "", maxResults, followLink)
 			count := 0
-			for err != nil && count < 3 {
+			for err != nil && count < 3 && lctx.Err() == nil {
 				logger.Warnf("Fail to list: %s, retry again", err.Error())
 				// slow down
 				time.Sleep(time.Millisecond * 100)
 
-				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+				objs, hasMore, nextToken2, err = store.List(lctx, prefix, marker, nextToken, "", maxResults, followLink)
 				count++
 			}
 			logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
 			if err != nil {
+				if lctx.Err() != nil {
+					return
+				}
 				// Telling that the listing has failed
 				select {
 				case out <- nil:
-				case <-ctx.Done():
+				case <-lctx.Done():
 					return
 				}
 				logger.Errorf("Fail to list after %s: %s", marker, err.Error())
@@ -485,7 +488,7 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 
 // ListAll on all the keys that starts at marker from object storage.
 func ListAll(store object.ObjectStorage, prefix, start, end string, followLink bool) (<-chan object.Object, error) {
-	return listAll(store, prefix, start, end, followLink, true)
+	return listAll(ctx, store, prefix, start, end, followLink, true)
 }
 
 var bufPool = sync.Pool{
@@ -1706,7 +1709,9 @@ func startSingleProducer(tasks chan<- object.Object, src, dst object.ObjectStora
 		includeStart = false
 	}
 
-	srckeys, err := listAll(src, prefix, startAfter, end, !config.Links, includeStart)
+	listCtx, cancelList := context.WithCancel(ctx)
+	defer cancelList()
+	srckeys, err := listAll(listCtx, src, prefix, startAfter, end, !config.Links, includeStart)
 	if err != nil {
 		return fmt.Errorf("list %s: %s", src, err)
 	}
@@ -1717,15 +1722,19 @@ func startSingleProducer(tasks chan<- object.Object, src, dst object.ObjectStora
 		close(t)
 		dstkeys = t
 	} else {
-		dstkeys, err = listAll(dst, prefix, startAfter, end, !config.Links, includeStart)
+		dstkeys, err = listAll(listCtx, dst, prefix, startAfter, end, !config.Links, includeStart)
 		if err != nil {
+			cancelList()
+			for range srckeys {
+			}
 			return fmt.Errorf("list %s: %s", dst, err)
 		}
 	}
 	err = produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix)
 	// produce 可能因 listing 失败、--limit 等提前返回；此时 filter 已因 done 关闭退出，
-	// 但 listAll 的流式 goroutine 还可能阻塞在发送上。把原始 channel 排空，
-	// 让它们正常关闭退出（否则 abort 后这些 goroutine 会泄漏到进程结束）。
+	// 但 listAll 的流式 goroutine 还可能阻塞在发送上。先取消本轮 listing context 让
+	// List/ListAll 返回并关闭 channel，再排空残留值（取消后很快结束，不会读完整源端）。
+	cancelList()
 	for range srckeys {
 	}
 	for range dstkeys {
@@ -2282,13 +2291,9 @@ func matchLeveledPath(rules []rule, key string) bool {
 	return true
 }
 
-func listCommonPrefix(store object.ObjectStorage, prefix string, cp chan object.Object, followLink bool, startAfter string, onChildPrefix func(string)) (chan object.Object, error) {
+func listCommonPrefix(lctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, followLink bool, startAfter string, onChildPrefix func(string)) (chan object.Object, error) {
 	srckeys := make(chan object.Object, 1000)
-	var objs []object.Object
-	var err error
-	var nextToken string
 	marker := startAfter
-	var hasMore bool
 	var thisListMaxResults int64 = maxResults
 	if strings.HasPrefix(store.String(), "file://") || strings.HasPrefix(store.String(), "nfs://") ||
 		strings.HasPrefix(store.String(), "gluster://") || strings.HasPrefix(store.String(), "jfs://") ||
@@ -2296,20 +2301,20 @@ func listCommonPrefix(store object.ObjectStorage, prefix string, cp chan object.
 		thisListMaxResults = math.MaxInt64
 	}
 
+	// 第一次 List 同步执行：这样不支持 delimiter listing 的后端（如某些
+	// 对象存储驱动）会真正返回 ErrNotSUP，让 startProducer 按预期退回单线程
+	// listing；此前错误在 goroutine 内被转成 nil 哨兵，fallback 永远走不到。
+	objs, hasMore, nextToken, err := store.List(lctx, prefix, marker, "", "/", thisListMaxResults, followLink)
+	if err != nil {
+		if lctx.Err() == nil {
+			logger.Errorf("list common prefixes %s: %s", prefix, err)
+		}
+		return nil, err
+	}
+
 	go func() {
 		defer close(srckeys)
 		for {
-			objs, hasMore, nextToken, err = store.List(ctx, prefix, marker, nextToken, "/", thisListMaxResults, followLink)
-			if err != nil {
-				logger.Errorf("list common prefixes %s: %s", prefix, err)
-				// 与 listAll 一致：发送 nil 哨兵，让 produce 把 listing 失败当错误中止并标 failed；
-				// 不能只打日志就 close channel，否则会以“空目录/部分结果”成功退出 0。
-				select {
-				case srckeys <- nil:
-				case <-ctx.Done():
-				}
-				return
-			}
 			if len(objs) > 0 {
 				marker = objs[len(objs)-1].Key()
 				for _, o := range objs {
@@ -2318,15 +2323,37 @@ func listCommonPrefix(store object.ObjectStorage, prefix string, cp chan object.
 							if onChildPrefix != nil {
 								onChildPrefix(o.Key())
 							}
-							cp <- o
+							select {
+							case cp <- o:
+							case <-lctx.Done():
+								return
+							}
 						}
 					} else {
-						srckeys <- o
+						select {
+						case srckeys <- o:
+						case <-lctx.Done():
+							return
+						}
 					}
 				}
 			}
 			if !hasMore {
 				break
+			}
+			objs, hasMore, nextToken, err = store.List(lctx, prefix, marker, nextToken, "/", thisListMaxResults, followLink)
+			if err != nil {
+				if lctx.Err() != nil {
+					return
+				}
+				logger.Errorf("list common prefixes %s: %s", prefix, err)
+				// 与 listAll 一致：发送 nil 哨兵，让 produce 把 listing 失败当错误中止并标 failed；
+				// 不能只打日志就 close channel，否则会以“空目录/部分结果”成功退出 0。
+				select {
+				case srckeys <- nil:
+				case <-lctx.Done():
+				}
+				return
 			}
 		}
 	}()
@@ -2632,12 +2659,15 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		}
 	}()
 
+	listCtx, cancelList := context.WithCancel(ctx)
 	var srckeys, dstkeys <-chan object.Object
 	// cleanup 必须在 produce 返回后执行（包括出错提前返回）：
-	// 先排空原始 channel，让 listCommonPrefix / listAll 的发送方能够正常结束；
+	// 先取消本轮 listCtx，让 listCommonPrefix 的挂起 List/发送尽快退出；
+	// 再排空原始 channel，让发送方能够正常结束；
 	// 再关闭 commonPrefix 让分发 goroutine 退出，并等待其子 prefix goroutine。
 	// 释放 concurrentList 令牌放在等待 done 之前，否则子 prefix 可能拿不到令牌而死锁。
 	cleanup := func() {
+		cancelList()
 		if srckeys != nil {
 			for range srckeys {
 			}
@@ -2666,7 +2696,7 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 	}
 
 	var err error
-	srckeys, err = listCommonPrefix(src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix)
+	srckeys, err = listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix)
 	if err == utils.ErrNotSUP {
 		cleanup()
 		return startSingleProducer(tasks, src, dst, prefix, config, checkpointMgr)
@@ -2683,7 +2713,7 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		close(t)
 		dstkeys = t
 	} else {
-		dstkeys, err = listCommonPrefix(dst, prefix, dcp, !config.Links, startAfter, nil)
+		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, nil)
 		if err == utils.ErrNotSUP {
 			cleanup()
 			return startSingleProducer(tasks, src, dst, prefix, config, checkpointMgr)
@@ -2733,7 +2763,7 @@ func scanSingle(src object.ObjectStorage, config *Config) (retErr error) {
 		}
 	}()
 
-	srcObjects, err := listAll(src, "", config.Start, config.End, true, true)
+	srcObjects, err := listAll(ctx, src, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list source: %w", err)
 	}
@@ -2789,11 +2819,11 @@ func scanSingle(src object.ObjectStorage, config *Config) (retErr error) {
 // scanOnlyCSV compares source and destination objects and writes results to CSV only (no DB).
 // 与 scanOnly 相同的双 List 归并对比，零 Head 调用；mtime 直接取自 List 返回的 LastModified。
 func scanOnlyCSV(src, dst object.ObjectStorage, config *Config) error {
-	srcObjects, err := listAll(src, "", config.Start, config.End, true, true)
+	srcObjects, err := listAll(ctx, src, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list source: %w", err)
 	}
-	dstObjects, err := listAll(dst, "", config.Start, config.End, true, true)
+	dstObjects, err := listAll(ctx, dst, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list destination: %w", err)
 	}
@@ -2900,11 +2930,11 @@ func scanOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 		}
 	}()
 
-	srcObjects, err := listAll(src, "", config.Start, config.End, true, true)
+	srcObjects, err := listAll(ctx, src, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list source: %w", err)
 	}
-	dstObjects, err := listAll(dst, "", config.Start, config.End, true, true)
+	dstObjects, err := listAll(ctx, dst, "", config.Start, config.End, true, true)
 	if err != nil {
 		return fmt.Errorf("list destination: %w", err)
 	}
@@ -3201,7 +3231,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			}
 		}
 		if syncDbService != nil || outputCSV != nil {
-			installSignalHandler(nil)
+			defer installSignalHandler(nil)()
 		}
 		return scanSingle(src, config)
 	}
@@ -3224,7 +3254,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			return fmt.Errorf("failed to start scan db job: %w", err)
 		}
 		if syncDbService != nil || outputCSV != nil {
-			installSignalHandler(nil)
+			defer installSignalHandler(nil)()
 		}
 		return scanOnly(src, dst, config)
 	}
@@ -3245,7 +3275,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			}
 		}
 		if syncDbService != nil || outputCSV != nil {
-			installSignalHandler(nil)
+			defer installSignalHandler(nil)()
 		}
 		return flattenOnly(src, dst, config)
 	}
@@ -3474,7 +3504,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	// 只要持有需要持久化的状态（checkpoint / DB / gate / CSV）就安装信号处理器；
 	// 不再只在 --enable-checkpoint 分支里安装。
 	if checkpointMgr != nil || syncDbService != nil || gateBuf != nil || outputCSV != nil {
-		installSignalHandler(checkpointMgr)
+		defer installSignalHandler(checkpointMgr)()
 	}
 
 	// abortErr 记录"提前失败"的原因（producer / manager 出错）。非 nil 时收尾必须把 job
@@ -4087,7 +4117,7 @@ func flattenOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 		}
 	}()
 
-	srcObjects, err := listAll(src, "", "", "", true, true)
+	srcObjects, err := listAll(ctx, src, "", "", "", true, true)
 	if err != nil {
 		return err
 	}

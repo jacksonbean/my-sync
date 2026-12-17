@@ -282,8 +282,9 @@ func (b *GateRecordBuffer) Add(rec *sync_db.SyncRecordV2) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		// 关闭后仍在投递（abortSync 路径下 worker 泄漏到进程退出、仍在调
-		// RecordSuccess/RecordFailure）必须计入 dropped，否则收尾的
+		// 关闭后仍在投递（如信号收尾 handleSignal 先 Close 后 os.Exit，或外部
+		// 并发关闭场景下 worker 仍在调 RecordSuccess/RecordFailure）必须计入
+		// dropped，否则收尾的
 		// "Gate records: N saved, M dropped" 会低报真实丢失量，
 		// "saved==0 && dropped==0 && copied>0" 那条不变量告警也可能被漏掉。
 		atomic.AddInt64(&b.droppedCount, 1)

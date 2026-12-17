@@ -123,10 +123,9 @@ func TestGateRecordBufferStatsNilSafe(t *testing.T) {
 	}
 }
 
-// TestGateRecordBufferAddAfterCloseIsCounted 覆盖"关闭后仍在投递"的路径：
-// abortSync 下 Sync() 不等 worker 就返回（listing goroutine 可能还在发送，不能 close(tasks)），
-// 随后 deferred 的 gateBuf.Close() 置 closed=true，此时仍在跑的 worker 调
-// RecordSuccess/RecordFailure 的记录会被丢弃。
+// TestGateRecordBufferAddAfterCloseIsCounted 覆盖"关闭后仍在投递"的防御性路径：
+// 如信号收尾先 Close 后 os.Exit、或外部并发关闭时，worker 仍调用
+// RecordSuccess/RecordFailure 的记录会被丢弃（普通 abort 路径已改为先等 worker 退出）。
 // 这些记录必须计入 dropped，否则收尾的 "Gate records: N saved, M dropped" 会低报真实丢失量，
 // "saved==0 && dropped==0 && copied>0" 那条不变量告警也会被漏掉。
 func TestGateRecordBufferAddAfterCloseIsCounted(t *testing.T) {

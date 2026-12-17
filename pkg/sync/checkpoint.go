@@ -949,63 +949,83 @@ func (m *CheckpointManager) StartPeriodicSave(interval time.Duration) {
 // 持久化的状态（checkpoint / DB 明细 / gate buffer / CSV）就安装，不能只在
 // --enable-checkpoint 时安装：否则普通 `--db` 运行 Ctrl-C 后 job 永远停在
 // running，异步明细与 gate buffer 也会丢。
-func installSignalHandler(checkpointMgr *CheckpointManager) {
+//
+// 返回值是停止函数：Sync 正常返回/出错返回时调用它移除 signal.Notify 并让
+// 等待 goroutine 退出。否则每调用一次 Sync 都会残留一个等信号的 goroutine
+// （以及旧 handler），同一进程多次调用会累积并在信号到来时使用过期全局状态。
+func installSignalHandler(checkpointMgr *CheckpointManager) func() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
 
 	go func() {
-		sig := <-sigChan
-		logger.Infof("Received signal %s, finalizing...", sig)
-		if checkpointMgr != nil {
-			checkpointMgr.Stop()
-			if err := checkpointMgr.Save(checkpointMgr.checkpoint); err != nil {
-				logger.Errorf("Failed to save checkpoint on signal: %v", err)
-			} else {
-				logger.Infof("Checkpoint saved successfully")
-			}
+		select {
+		case <-stopCh:
+			return
+		case sig := <-sigChan:
+			handleSignal(sig, checkpointMgr)
 		}
-
-		// Flush any pending async DB writes before exiting
-		if syncDbService != nil {
-			if err := syncDbService.Close(); err != nil {
-				logger.Errorf("Failed to flush DB audit records on signal: %v", err)
-			}
-			// 信号中断也要标记 job 结束，否则 jobs 表永久残留 running。
-			// Close 只停异步队列，底层连接仍可用，EndJob 正常生效。
-			// 计数器在 Sync 初始化过程中才创建，这里做 nil 保护，
-			// 防止信号在初始化早期到达时 panic。
-			job := sync_db.JobInfo{ID: syncDbJobID, Status: sync_db.JobFailed, EndTime: time.Now()}
-			if handled != nil {
-				job.TotalObjects = handled.GetTotal()
-			}
-			if copied != nil {
-				job.CopiedObjects = copied.Current()
-			}
-			if copiedBytes != nil {
-				job.TotalBytes = copiedBytes.Current()
-			}
-			if skipped != nil {
-				job.SkippedObjects = skipped.Current()
-			}
-			_ = syncDbService.EndJob(syncDbJobID, job)
-		}
-		if gateBuf != nil {
-			_ = gateBuf.Close()
-		}
-		if outputCSV != nil {
-			outputCSV.Flush()
-		}
-		if outputCSVFile != nil {
-			_ = outputCSVFile.Close()
-		}
-
-		// 按 POSIX 约定退出：128 + 信号值（SIGINT → 130，SIGTERM → 143），
-		// 让外层脚本 / cron / 编排系统能识别"被中断"而不是"成功完成"。
-		if s, ok := sig.(syscall.Signal); ok {
-			os.Exit(128 + int(s))
-		}
-		os.Exit(1)
 	}()
+	return func() {
+		stopOnce.Do(func() {
+			signal.Stop(sigChan)
+			close(stopCh)
+		})
+	}
+}
+
+func handleSignal(sig os.Signal, checkpointMgr *CheckpointManager) {
+	logger.Infof("Received signal %s, finalizing...", sig)
+	if checkpointMgr != nil {
+		checkpointMgr.Stop()
+		if err := checkpointMgr.Save(checkpointMgr.checkpoint); err != nil {
+			logger.Errorf("Failed to save checkpoint on signal: %v", err)
+		} else {
+			logger.Infof("Checkpoint saved successfully")
+		}
+	}
+
+	// Flush any pending async DB writes before exiting
+	if syncDbService != nil {
+		if err := syncDbService.Close(); err != nil {
+			logger.Errorf("Failed to flush DB audit records on signal: %v", err)
+		}
+		// 信号中断也要标记 job 结束，否则 jobs 表永久残留 running。
+		// Close 只停异步队列，底层连接仍可用，EndJob 正常生效。
+		// 计数器在 Sync 初始化过程中才创建，这里做 nil 保护，
+		// 防止信号在初始化早期到达时 panic。
+		job := sync_db.JobInfo{ID: syncDbJobID, Status: sync_db.JobFailed, EndTime: time.Now()}
+		if handled != nil {
+			job.TotalObjects = handled.GetTotal()
+		}
+		if copied != nil {
+			job.CopiedObjects = copied.Current()
+		}
+		if copiedBytes != nil {
+			job.TotalBytes = copiedBytes.Current()
+		}
+		if skipped != nil {
+			job.SkippedObjects = skipped.Current()
+		}
+		_ = syncDbService.EndJob(syncDbJobID, job)
+	}
+	if gateBuf != nil {
+		_ = gateBuf.Close()
+	}
+	if outputCSV != nil {
+		outputCSV.Flush()
+	}
+	if outputCSVFile != nil {
+		_ = outputCSVFile.Close()
+	}
+
+	// 按 POSIX 约定退出：128 + 信号值（SIGINT → 130，SIGTERM → 143），
+	// 让外层脚本 / cron / 编排系统能识别"被中断"而不是"成功完成"。
+	if s, ok := sig.(syscall.Signal); ok {
+		os.Exit(128 + int(s))
+	}
+	os.Exit(1)
 }
 
 func trackCheckpointCompletion(key string, err error, mgr *CheckpointManager, config *Config) {

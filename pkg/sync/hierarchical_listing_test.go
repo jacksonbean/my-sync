@@ -56,6 +56,28 @@ func TestHierarchicalListingSuccess(t *testing.T) {
 	}
 }
 
+// TestHierarchicalListingFallsBackWhenDelimiterUnsupported 验证层级 listing 的
+// store.List 返回 ErrNotSUP 时会真正退回单线程 listing。此前 listCommonPrefix
+// 在 goroutine 里把错误转成 nil 哨兵，fallback 分支永不触发，导致不支持
+// delimiter listing 的后端以 listing failed 失败。
+func TestHierarchicalListingFallsBackWhenDelimiterUnsupported(t *testing.T) {
+	os.Args = []string{}
+	src := newMetaMemStore("hier-fallback-src")
+	src.put(t, "a/one.dat", "aaa", "text/plain", nil)
+	src.put(t, "a/two.dat", "bbb", "text/plain", nil)
+	src.put(t, "z.dat", "zzz", "text/plain", nil)
+	dst := newMetaMemStore("hier-fallback-dst")
+	cfg := &Config{Threads: 1, ListThreads: 2, ListDepth: 2, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+	if err := Sync(src, dst, cfg); err != nil {
+		t.Fatalf("hierarchical listing fallback failed: %s", err)
+	}
+	for _, key := range []string{"a/one.dat", "a/two.dat", "z.dat"} {
+		if _, err := dst.Head(ctx, key); err != nil {
+			t.Fatalf("fallback did not sync %s: %v", key, err)
+		}
+	}
+}
+
 // TestHierarchicalListingStartEndFallback 验证 --list-threads > 1 搭配 --start/--end
 // 时仍能精确过滤范围（自动退回单线程 listing）。
 func TestHierarchicalListingStartEndFallback(t *testing.T) {

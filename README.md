@@ -189,7 +189,7 @@ flowchart TD
     PS -. "listing 失败（nil 哨兵）" .-> ABORT
     PR -. "恢复失败" .-> ABORT
     PF -. "出错" .-> ABORT
-    ABORT["abortSync<br/>走完整收尾（job=failed、lost 落库）<br/>保留 checkpoint 供下次续跑<br/>刻意不 close(tasks)：listing goroutine 可能仍在发送"] --> FIN
+    ABORT["abortSync<br/>先 cancel listing / close(tasks) + wg.Wait()<br/>等 worker 退出后再走完整收尾<br/>job=failed、lost 落库、保留 checkpoint"] --> FIN
 
     FIN["收尾 syncExitFunc()"] --> E1["打印 Found: total / excluded / skipped / copied / extra<br/>checked / deleted / failed / dst-missing / src-updated / lost"]
     E1 --> E2{"lost > 0 ?"}
@@ -1644,11 +1644,11 @@ size 变回去仍持续 / mtime 变新或变旧）。
   `--max-failure` 走 `os.Exit(1)`，**defer 不会执行**，所以收尾里会显式刷一次 gate buffer
   并打印 `Gate records: N saved, M dropped`——否则最后 ≤500 条 gate 记录会静默丢失，
   收尾的可观测性一行都不会打。
-- **gate buffer 关闭后仍在投递的记录计入 `dropped`**：`abortSync` 路径下 `Sync()` 不等 worker
-  就返回（producer 派生的 listing goroutine 可能还在往 `tasks` 发送，**不能** `close(tasks)`），
-  随后 deferred 的 `gateBuf.Close()` 置 `closed=true`，仍在跑的 worker 调
-  `RecordSuccess/RecordFailure` 的记录会被丢弃——这些必须计入 `dropped`，
-  否则收尾会低报真实丢失量，「saved==0 && dropped==0 && copied>0」那条不变量告警也会被漏掉。
+- **gate buffer 关闭后仍在投递的记录计入 `dropped`**：这是防御性语义（如信号收尾路径
+  `handleSignal` 先 `gateBuf.Close()` 后 `os.Exit`，或外部并发关闭场景）。关闭后
+  `RecordSuccess/RecordFailure` 的记录被丢弃时必须计入 `dropped`，否则收尾会低报真实丢失量，
+  「saved==0 && dropped==0 && copied>0」那条不变量告警也会被漏掉。普通 abort 路径现在
+  `close(tasks)` + `wg.Wait()` 等 worker 退出后再做 DB/job 收尾，不再依赖该兜底。
 - 同步结束存在失败或 lost 对象（已扫描但未被处理）时，job 标记为 `failed`，
   退出码非零并保留 checkpoint 供下次续传。
 
@@ -1860,13 +1860,25 @@ cp juicefs README.md "dist/$NAME/"
 - **checkpoint 续跑不再回填上一轮计数**：`Found`、`skipped`、`copied` 等按本轮实际处理对象统计，
   修掉续跑时 unresolved/pending/failed 重判导致的重复累计（如 2 个对象显示 `Found: 4`）。
   checkpoint 仍恢复 prefix/pending/failed/multipart 等待办状态；旧 `Stats` 在加载时清零。
-- **`--list-threads > 1` 出错 abort 不再泄漏 goroutine**：producer 提前返回时排空 listing 流、
-  等待子 prefix goroutine；`abortSync` 关闭 `tasks` 并等待 worker 退出后再做 job/DB 收尾。
-  单测 `pkg/sync/hierarchical_listing_leak_test.go` 检查 worker / listCommonPrefix /
-  startProducer / filter 等 goroutine 均已退出。
+- **`--list-threads > 1` 出错 abort 不再泄漏 goroutine**：producer 提前返回时取消本轮 listing
+  context、排空/关闭 listing 流、等待子 prefix goroutine；`abortSync` 关闭 `tasks` 并等待
+  worker 退出后再做 job/DB 收尾。单测 `pkg/sync/hierarchical_listing_leak_test.go` 检查
+  worker / listCommonPrefix / startProducer / filter 等 goroutine 均已退出。
+- **提前结束不再读完整源端 listing**：`listAll` / `listCommonPrefix` / `ListAllWithDelimiter`
+  接受本轮 context；`produce` 返回（`--limit` 提前完成或 listing 出错）后取消该 context，
+  源/目标 listing 的 List 与发送立即返回并关闭 channel，不再为了排空而把整个源清单读完。
+  `--limit` 大桶提前退出的性能回归已消除。
+- **signal handler 不再泄漏**：`installSignalHandler` 返回停止函数；`Sync` 通过 defer 调用
+  `signal.Stop` 并退出等待信号 goroutine。重复调用 `Sync` 不再累积 handler / 旧全局状态。
+  单测 `TestSignalHandlerStopsAfterSync`。
+- **delimiter listing 不支持时真正 fallback 单线程**：`listCommonPrefix` 改为同步执行首次
+  `List`，可以把 `ErrNotSUP` 返回给 `startProducer` 并走 `startSingleProducer`；不再在
+  goroutine 里把不支持错误转成 nil 哨兵后直接失败。单测
+  `TestHierarchicalListingFallsBackWhenDelimiterUnsupported`。
 - 相关回归：`TestCheckAllRejectsUpdate`、`TestListAllWithDelimiterInclusiveEnd`、
   `TestFileSourceEndInclusive`、`TestCheckpointResumeKeepsSrcUpdatedAlert`（新增计数断言）、
-  `TestHierarchicalListingSuccess`、`TestHierarchicalListingErrorDoesNotLeakWorkers`。
+  `TestHierarchicalListingSuccess`、`TestHierarchicalListingErrorDoesNotLeakWorkers`、
+  `TestFileLimitCleansListing`、`TestSignalHandlerStopsAfterSync`。
 
 ### 历史修复摘记（2026-06 审查）
 

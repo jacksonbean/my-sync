@@ -305,7 +305,11 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				return nil
 			}
 			if key >= start {
-				listed <- e
+				select {
+				case listed <- e:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			} else if !strings.HasPrefix(start, key) {
 				continue
 			}
@@ -355,7 +359,10 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 		defer close(listed)
 		err := walk(prefix, entries)
 		if err != nil {
-			listed <- nil
+			select {
+			case listed <- nil:
+			case <-ctx.Done():
+			}
 		}
 	}()
 	return listed, nil
