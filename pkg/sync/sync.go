@@ -71,7 +71,7 @@ var (
 	deleted, failed         *utils.Bar
 	listedPrefix            *utils.Bar
 	concurrent              chan int
-	limiter                 *mixedLimiter
+	limiter                 atomic.Pointer[mixedLimiter]
 	totalHandled            atomic.Int64
 
 	// 双层门卫全局变量（由 Sync() 初始化，produce/worker 使用）
@@ -86,6 +86,12 @@ var (
 type mixedLimiter struct {
 	global *globalLimit
 	local  *ratelimit.Bucket
+}
+
+// currentLimiter 原子读取当前运行的带宽限速器。上一次 Sync 遗留的下载 goroutine
+// 可能还在读它，所以读写都必须走 atomic.Pointer，不能直接赋值。
+func currentLimiter() *mixedLimiter {
+	return limiter.Load()
 }
 
 func (l *mixedLimiter) Wait(count int64) {
@@ -337,7 +343,15 @@ func writeCSV(rec ...string) {
 	}
 }
 
+// csvError flushes the CSV writer (csv.Writer 内部带 bufio，写错误要到 Flush 才暴露)
+// 并返回首个写错误，供 scan 模式在收尾时把「截断的 CSV + exit 0」变成失败。
 func csvError() error {
+	if outputCSV != nil {
+		outputCSV.Flush()
+		if err := outputCSV.Error(); err != nil && csvWriteErr == nil {
+			csvWriteErr = err
+		}
+	}
 	if csvWriteErr == nil {
 		return nil
 	}
@@ -603,8 +617,8 @@ func deleteObj(storage object.ObjectStorage, key string, dry bool) error {
 }
 
 func calPartChksum(objStor object.ObjectStorage, key string, abort chan struct{}, offset, length int64) (uint32, error) {
-	if limiter != nil {
-		limiter.Wait(length)
+	if l := currentLimiter(); l != nil {
+		l.Wait(length)
 	}
 	select {
 	case <-abort:
@@ -677,8 +691,8 @@ func compObjPartBinary(src, dst object.ObjectStorage, key string, abort chan str
 	if length < 0 {
 		return fmt.Errorf("invalid negative checksum length %d for %s", length, key)
 	}
-	if limiter != nil {
-		limiter.Wait(length)
+	if l := currentLimiter(); l != nil {
+		l.Wait(length)
 	}
 	select {
 	case <-abort:
@@ -1051,8 +1065,8 @@ type withProgress struct {
 }
 
 func (w *withProgress) Read(b []byte) (int, error) {
-	if limiter != nil {
-		limiter.Wait(int64(len(b)))
+	if l := currentLimiter(); l != nil {
+		l.Wait(int64(len(b)))
 	}
 	n, err := w.r.Read(b)
 	copiedBytes.IncrInt64(int64(n))
@@ -1089,8 +1103,8 @@ func init() {
 }
 
 func doUploadPart(src, dst object.ObjectStorage, srckey string, off, size int64, key, uploadID string, num int, calChksum bool) (*object.Part, uint32, error) {
-	if limiter != nil {
-		limiter.Wait(size)
+	if l := currentLimiter(); l != nil {
+		l.Wait(size)
 	}
 	start := time.Now()
 	sz := size
@@ -1365,10 +1379,12 @@ func initBandwidthLimiter(config *Config) chan struct{} {
 		}()
 	}
 	if localLimit != nil || gLimit != nil {
-		limiter = &mixedLimiter{
+		limiter.Store(&mixedLimiter{
 			global: gLimit,
 			local:  localLimit,
-		}
+		})
+	} else {
+		limiter.Store(nil)
 	}
 	return checkBalanceDone
 }
@@ -3306,22 +3322,31 @@ func resetPerRunState(config *Config) {
 	preserveMeta = config.PreserveMeta
 	transformMeta = config.TransformMeta
 	totalHandled.Store(0)
-	ignoreFiles = 0
-	handled = nil
-	pending = nil
-	copied, copiedBytes = nil, nil
-	checked, checkedBytes = nil, nil
-	skipped, skippedBytes = nil, nil
-	excluded, excludedBytes = nil, nil
-	extra, extraBytes = nil, nil
-	deleted, failed = nil, nil
-	listedPrefix = nil
-	limiter = nil
+	atomic.StoreInt64(&ignoreFiles, 0)
+	// 进度条指针不能在这里置 nil：上一次 Sync 遗留的 goroutine 可能还在用它们
+	// （置 nil 会 panic，直接赋值会与遗留 goroutine 的读取数据竞争）。
+	// 始终创建的那几个 bar 每轮都会被重新创建；只有按开关创建的这几个可能残留，
+	// 这里把残留 bar 的计数清零即可（mpb 内部是原子操作）。
+	for _, b := range []*utils.Bar{checked, checkedBytes, deleted, failed, listedPrefix} {
+		if b != nil {
+			b.SetCurrent(0)
+		}
+	}
+	limiter.Store(nil)
 	outputCSV = nil
 	outputCSVFile = nil
 	csvWriteErr = nil
-	object.TryCFR = false
-	object.PutInplace = config.Inplace
+	// object 包的全局开关同样可能被遗留 goroutine 读取：只在值确实需要变化时写。
+	if object.TryCFR {
+		object.TryCFR = false
+	}
+	if config.Inplace {
+		if !object.PutInplace {
+			object.PutInplace = true
+		}
+	} else if object.PutInplace {
+		object.PutInplace = false
+	}
 
 	scannedKeys = sync.Map{}
 	atomic.StoreInt64(&scannedKeysCount, 0)

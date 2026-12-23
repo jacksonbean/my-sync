@@ -7,6 +7,11 @@
 > **2026-12-17 更新**：文中“`--check-all --update` 漏检”为修复前实测；现该组合在 `Sync()` 入口
 > 直接报错。file 源 `--end` 已改为包含边界；checkpoint 续跑计数改按本轮重新统计；
 > 层级 listing 出错 abort 的 goroutine 泄漏已修复。历史叙述保留作问题背景。
+> **2026-12-23 更新**：checkpoint 续跑恢复的 pending/failed 对象会重新走两层 gate 与选择策略；
+> 第二层 Head 失败写入 checkpoint（续跑必重试）；层级 listing 记录顶层 prefix 状态；
+> delimiter fallback 不再丢 `--start`；`--limit` 与 extra 删除统一原子 claim；
+> 门卫模式下对「目标端 listing 里没有的 key」也做实时 Head；`--delete-src-after` 失败按 failed 落库；
+> scan 模式拒绝 `--files-from`/`--limit`/`--max-failure`/`--checkpoint-*`，CSV 写失败返回非 0。
 >
 > **部署形态：`juicefs.exe` 跑在 Windows 本机，源是本地目录（NTFS）**，目标为 S3 兼容存储。
 > Windows 特有的前提修正、编译方式与边界见 [7.5 Windows 源端](#75-windows-源端)。
@@ -251,7 +256,11 @@ trace 只有它 1 次 `HeadObject`，第二层以 `dst.mtime >= src.mtime` 跳�
     `--start`/`--end`/`--checkpoint-*`/`--files-from` 互斥。
   - Head 驱动判重，默认按 size / `--update` 按 mtime / `--force-update` 覆盖；Head 失败 / 同名冲突记 failed。
 - **`--scan` / `--scan-single`**
-  - 零 Head（双 List 归并 / 单桶 List），明细 `source_mtime`/`target_mtime` 有值（正常同步为 NULL）。
+  - 不逐对象 Head（双 List 归并 / 单桶 List；仅显式 `--start` 时 Head 起点 key），
+    `--scan` 明细的 `source_mtime`/`target_mtime` 有值（missing 行 `target_mtime` 为 NULL、
+    extra 行 `source_mtime` 为 NULL），`--scan-single` 只有 `source_mtime`（正常同步两列均为 NULL）。
+  - `--scan`/`--scan-single` 明确拒绝 `--files-from`/`--limit`/`--max-failure`/`--checkpoint-*`
+    （这些参数在 scan 模式下不生效）；CSV 写失败会让运行失败并返回非 0。
   - 实测修复：此前 file 源会把目录条目（含根 `""`、`dirA/`、`dirB/`）误计为 `missing`
     （30 文件报 `33 objects, matches: 30, missing: 3, extra: 1`）；现在默认 `--dirs=false` 时与
     正常同步一致跳过目录条目（`30 objects, matches: 30, missing: 0, extra: 1`；`--scan-single 30 objects`）。
@@ -845,11 +854,16 @@ Found: 31, skipped: 29 (113.80 KiB), copied: 1 (4.00 KiB), extra: 1 (4.00 KiB), 
 - 全量：`--list-threads 4 --list-depth 2` 到新前缀 `hier/`：`Found: 30, copied: 30`，目标 30；
   无变更再跑：`Found: 30, skipped: 30, copied: 0`，exit 0。
 - 范围（`--start dirA/fileA11.txt --end dirA/fileA12.txt`，新前缀 `range/`，list-threads 4）：
-  `Found: 1, copied: 1`，目标只有 `fileA11.txt`；用 `--list-threads 1` 重跑同样只有 1。
-  → **file 后端 `--end` 是排他上界（2026-12-17 已修复为包含上界）**。
-- 将 `--end` 改为 `dirA/fileA13.txt`（新前缀 `range2/`，list-threads 4）：`Found: 2, copied: 2`，
-  目标正好 `dirA/fileA11.txt`、`dirA/fileA12.txt`。
-- 结论：`--list-threads > 1` 与 `--start/--end` 同用自动退回单线程，范围正确；写范围时给下一个 key 作 end。
+  修复前 `Found: 1, copied: 1`，目标只有 `fileA11.txt`（file 后端当时把 `--end` 当排他上界）；
+  **2026-12-17 起 `--end` 是包含上界**（与 S3 / `--scan` 一致），现在这条命令会同步
+  `fileA11.txt` 与 `fileA12.txt` 两个对象。
+- 将 `--end` 改为 `dirA/fileA13.txt`（新前缀 `range2/`，list-threads 4）：`Found: 3, copied: 3`，
+  目标为 `dirA/fileA11.txt`、`dirA/fileA12.txt`、`dirA/fileA13.txt`。
+- 结论：`--list-threads > 1` 与 `--start/--end` 同用自动退回单线程，范围正确；
+  **分片时下一段的 `--start` 必须是上一段 `--end` 之后的下一个 key**（两端都是包含边界，
+  不能把同一个 key 同时用作上一段 end 和下一段 start，否则该对象会被两段各同步一次）。
+- 补充（2026-12-23）：delimiter fallback（file 等后端）不再丢 `--start` 指定的平铺 key，
+  checkpoint 续跑（`includeStart=false`）也不会重复起点 key；`--delete-dst` 下不再误删目标端起点对象。
 - 层级 listing 的 List 错误由单测 `TestHierarchicalListingErrorFails` 覆盖（错误经 nil 哨兵传播 → Sync 失败）。
 
 ### A.8 Run 5 — `--files-from`（目录前缀 / 缺口 / Scanner 错误）

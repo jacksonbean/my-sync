@@ -5,6 +5,11 @@
 > **适用版本**：sync-only fork，基于 `44d9756`（功能与实测基线 `0358fd7`，2026-12-15）
 > **2026-12-17 更新**：`--check-all` 与 `--update` 改为启动直接报错；file 源 `--end` 改为包含边界；
 > checkpoint 续跑计数按本轮重新统计。
+> **2026-12-23 更新**：checkpoint 续跑会重新走两层 gate 与选择策略（不再直接覆盖目标端新数据）；
+> 第二层 Head 失败写入 checkpoint 续跑重试；层级 listing 记录顶层 prefix 状态；
+> delimiter fallback 不再丢 `--start`；`--limit` 与 extra 删除统一原子 claim；
+> `--delete-src-after` 失败按 failed 落库；scan 模式拒绝 `--files-from`/`--limit`/`--max-failure`/
+> `--checkpoint-*`，CSV 写失败返回非 0；`--list-threads` 必须 ≥ 1。
 > **目标读者**：负责数据迁移、日常同步与审计的交付/运维/应用团队
 > **关联文档**：[README](README.md)（完整参数与数据表详解）、[迁移方案与实测记录](juicefs-s3-migration-plan.md)（2026-12-15 全量测试实录）
 
@@ -109,12 +114,23 @@
    - gate 表跨运行复用（表名只由 src/dst 决定），程序自动建库建表；`--gate auto/on/off` 三态控制。
 3. **`--scan` 零 Head 对比 / `--scan-single` 单桶盘点**
    - 双 List 归并，输出 `matches/differs/missing/extra`（或单桶清单）；
-   - `--output` 导出 CSV；scan 模式记录 `source_mtime`/`target_mtime`；`--full-key` 保留完整 key。
+   - `--output` 导出 CSV；`--full-key` 保留完整 key；
+   - mtime 列：`--scan` 写 `source_mtime`/`target_mtime`（missing 行 `target_mtime` 为 NULL、
+     extra 行 `source_mtime` 为 NULL）；`--scan-single` 只有 `source_mtime`（没有 `target_mtime` 列）；
+   - 「零 Head」指不逐对象 Head：显式给 `--start` 时会额外 Head 一次起点 key
+     （`--scan` 源/目各一次，`--scan-single` 一次）；
+   - CSV 写失败（磁盘满等）现在会让运行失败并返回非 0，不会留下截断文件却 exit 0。
 4. **`--flatten` 按文件名平铺**
    - 适合“目标桶根目录直接按文件名放”的迁移；同名冲突/Head 失败记 failed 不覆盖；
    - 支持 `--check-change`、`--bwlimit`、`--limit`/`--max-failure`。
 5. **checkpoint / files-from 加固**
    - 未解决的 `src_updated`/`dst_missing` key 写入 checkpoint，续跑时显式重判；
+   - 续跑恢复的 pending/failed 对象会重新 Head 源与目标端并重走两层 gate 与
+     `--ignore-existing`/`--update` 判定（不会拿上一轮的 listing 快照直接覆盖目标端）；
+   - 第二层 Head 失败的对象会写入 checkpoint 的 failed 集合，续跑一定重试；
+   - 层级 listing（`--list-threads > 1`）会记录顶层 prefix 状态，续跑不会漏掉未列出的前缀；
+   - `--check-all` 的 `markChecksum` 标记在 checkpoint 里单独保存（`size_marker`），
+     续跑仍做内容校验；旧 checkpoint（只有负 size）会 failed 而不是伪判一致。
    - `--dry` 不读取/写入/删除 checkpoint；
    - 配置哈希/校验覆盖 metadata、inplace、delete-src-after、`--files-from` 内容摘要等；
    - `--files-from` 精确 key 续跑只处理该 key，目录前缀按 prefix 处理。
@@ -144,9 +160,14 @@
 另外以下组合会被明确拒绝（启动即 FATAL）：
 
 - `--check-all` + `--gate=on`（`--check-all` 会自动关闭 gate，二者冲突）；
+- `--check-all` + `--update`（`--update` 会在校验前跳过目标端更新的对象，导致漏检）；
 - `--db` + `--worker` / `--manager`（DB 审计/gate 按进程产生，不能跨 worker 汇总）；
 - `--dry` + `--db`（dry-run 不写 DB）；
-- `--flatten` 与删除/校验/scan/worker/断点/范围类参数互斥（详见 README 参数表）。
+- `--flatten` 与删除/校验/scan/worker/断点/范围类参数互斥（详见 README 参数表）；
+- `--scan` / `--scan-single` 与 `--files-from` / `--limit` / `--max-failure` / `--checkpoint-*`
+  （scan 模式只做 List 归并，这些参数不会生效）；
+- `--list-threads` < 1（0 会永久阻塞、负数 panic）；`--enable-checkpoint` 时
+  `--checkpoint-interval` <= 0。
 
 ---
 
@@ -232,7 +253,8 @@ flowchart TD
   `src_updated`、`dst_missing` **始终绕过白名单**落库——它们正是最需要人工关注的。
 - `--scan` 用独立 `scan_jobs` + `scan_sync`；`--scan-single` 用 `single_scan_jobs` + `single_scan`；
   `--flatten --db` 复用正常同步的 job/明细表。
-- 正常同步明细的 `source_mtime`/`target_mtime` 为 NULL（mtime 基线看 gate 表）；scan 模式会填充这两列。
+- 正常同步明细的 `source_mtime`/`target_mtime` 为 NULL（mtime 基线看 gate 表）；
+  `--scan` 会填充这两列（missing/extra 行只有一侧有值），`--scan-single` 只有 `source_mtime`。
 - job 状态：存在 `failed`/`lost`/`dst_missing`/`src_updated` 或 DB 明细丢弃时为 `failed`，**退出码非 0**。
 
 常用查询（把 `<job_id>` / `<hash>` 替换为实际值）：

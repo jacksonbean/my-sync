@@ -525,6 +525,9 @@ mtime/size 替换 listing 快照里的 `dstObj`。Head 返回不存在时按目�
 | 正常同步（默认） | 复制/删除/校验 | 是 |
 | `--scan` | src/dst 双 List 归并对比（零 Head 调用），输出 matches/differs/missing/extra | 只 List |
 | `--scan-single` | 只 List 源桶，记录 key/size/storage_class | 否 |
+
+> 「零 Head」指不逐对象 Head：只在显式给了 `--start` 时，`listAll` 会对起点 key 做一次
+> `Head` 把它补进结果（`--scan` 源/目各一次，`--scan-single` 一次）。
 | `--flatten` | 按文件名平铺到目标根目录（Head 驱动判重 + 复制） | 是 |
 
 ## 常用场景
@@ -1687,8 +1690,8 @@ size 变回去仍持续 / mtime 变新或变旧）。
 ## 已知限制
 
 - `encrypted.Get()` 将整个密文加载到内存后再解密。
-- `chunkedEncrypted.ListAll` 在调用方提前停止读取时可能泄漏 goroutine。
-- 全局计数器/状态使用包级别变量（同一进程内不支持多个并发 `Sync()` 调用）。
+- 全局计数器/状态使用包级别变量（同一进程内**不支持并发** `Sync()` 调用；顺序多次调用
+  已在 `Sync()` 入口统一重置进度条 / limiter / 延迟删除列表 / CSV 状态）。
 - gate 表不会自动清理；以 gate 表为事实来源意味着目标端被外部删除后增量同步**不会自动补复制**
   ——只记 `dst_missing` 并告警，需要用户确认后用 `--force-update` 或重建 gate 表。
   注意此时 job 记 `failed`、退出码非 0：目标端被删掉对象属于「这次运行没同步到位」，
@@ -1892,6 +1895,43 @@ cp juicefs README.md "dist/$NAME/"
   单测 `TestCheckpointSerializationPreservesSizeMarkers`、
   `TestCheckAllCheckpointResumePendingMarkChecksum`、
   `TestCompObjBinaryRejectsNegativeSize`。
+
+### 2026-12-23 复审修复（第二批）
+
+- **checkpoint 续跑重新走 gate/选择策略**：恢复出来的 pending/failed 对象不再把上一轮的
+  listing 快照直接投给 worker，而是重新 Head 源与目标端并经 `produce` 的第一层 gate、
+  第二层实时 Head、`--ignore-existing` / `--update` 判定；源端已不存在的 key 直接清除。
+- **第二层 Head 失败写入 checkpoint**：Head 失败的对象会进 checkpoint 的 failed 集合，
+  续跑一定会重试（此前只推进 `LastListedKey`，续跑可能 `failed: 0` 却没处理它）。
+- **层级 listing 记录顶层 prefix 状态**：`startProducer` 入口即注册 prefix state，
+  避免「root listing 未完成 + 尚未处理任何根对象」时 checkpoint 里没有 root，
+  续跑静默漏掉未列出的根对象/兄弟前缀。
+- **delimiter fallback 不再丢 `--start`**：`listAll` 在 `List` 不支持时把
+  `ListAllWithDelimiter` 的流泵回原 channel，已由 `Head(start)` 送出的起点对象不会丢，
+  `includeStart=false`（checkpoint 续跑）也不会重复起点；`--delete-dst` 下不再误删目标端起点对象。
+- **层级 listing 先确认目标端支持再派发子 prefix**：dst 报 `ErrNotSUP` 时不再出现
+  「子 producer 已开始复制 + fallback 单线程整棵重列」的重复处理。
+- **`--limit` 统一走 `claimLimit` 且先处理 extra**：extra 删除不会把已占名额的源对象丢成
+  `lost`，也不会把 `Limit` 扣成负数（负数此前等价于不限量）。
+- **跨 `Sync()` 调用重置全局状态**：进度条、limiter、`srcDelayDel`/`dstDelayDel`、CSV 状态
+  在每次 `Sync()` 入口重置；上一次运行的延迟删除列表不会再删到下一次运行的目标端。
+- **第二层实时 Head 覆盖「目标端 listing 里没有该 key」**：门卫模式下即使 listing 快照里
+  没有这个 key，也会实时 Head 一次再裁决（应用可能在 listing 期间写入目标端）。
+  代价是门卫模式对「目标端确实不存在」的对象多一次 Head；`--gate=off` 不受影响。
+- **`--delete-src-after` 失败不再写成成功**：源端删除失败时明细写 `failed`、gate 写 failed，
+  不再出现「job failed 但明细 copied、gate success」。
+- **checkpoint 保存不再与 `--limit` 数据竞争**：`Save` 对 `Config` 做快照（`Limit` 原子读取）。
+- **scan 模式 CSV 写失败会让运行失败**：`Write`/`Flush`/`Close` 错误都会返回非 0，
+  不再留下截断的 `--output` 文件却 exit 0。
+- **参数校验**：`--list-threads` 必须 ≥ 1（0 会永久阻塞、负数 panic）；
+  `--enable-checkpoint` 时 `--checkpoint-interval` 必须 > 0；
+  `--scan`/`--scan-single` 明确拒绝 `--files-from`/`--limit`/`--max-failure`/`--checkpoint-*`
+  （这些参数在 scan 模式下不生效）。
+- **对象层取消不再泄漏**：`ListAllWithDelimiter` 的 per-walk worker 在 context 取消 / `--end`
+  返回时都会退出；`withPrefix` / `chunkedEncrypted` / `redis` / `sharding` 的 `ListAll`
+  发送都监听 context，取消后不会留下阻塞的 sender。
+- 相关回归：`pkg/object/list_cancel_test.go`、`pkg/sync/checkpoint_marker_test.go`，
+  以及本轮新增的 review 回归测试。
 
 ### 历史修复摘记（2026-06 审查）
 

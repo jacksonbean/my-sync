@@ -69,8 +69,8 @@ func (r *parallelDownloader) download() {
 			}
 			var saved bool
 			if !r.hasErr() {
-				if limiter != nil {
-					limiter.Wait(size)
+				if l := currentLimiter(); l != nil {
+					l.Wait(size)
 				}
 				var in io.ReadCloser
 				e := try(3, func() error {
