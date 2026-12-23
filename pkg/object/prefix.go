@@ -203,15 +203,12 @@ func (p *withPrefix) ListAll(ctx context.Context, prefix, marker string, followL
 		return r, err
 	}
 	r2 := make(chan Object, 10240)
-	go func() {
-		for o := range r {
-			if o != nil && o.Key() != "" {
-				o = p.updateKey(o)
-			}
-			r2 <- o
+	go forwardListAll(ctx, r, r2, func(o Object) Object {
+		if o != nil && o.Key() != "" {
+			o = p.updateKey(o)
 		}
-		close(r2)
-	}()
+		return o
+	})
 	return r2, nil
 }
 

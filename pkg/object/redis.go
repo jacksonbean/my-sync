@@ -116,8 +116,19 @@ func (t *redisStore) ListAll(ctx context.Context, prefix, marker string, followL
 
 	go func() {
 		defer close(objs)
+		send := func(o Object) bool {
+			select {
+			case objs <- o:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
 		lKeyList := len(keyList)
 		for start := 0; start < lKeyList; start += batch {
+			if ctx.Err() != nil {
+				return
+			}
 			end := start + batch
 			if end > lKeyList {
 				end = lKeyList
@@ -129,7 +140,7 @@ func (t *redisStore) ListAll(ctx context.Context, prefix, marker string, followL
 			}
 			cmds, err := p.Exec(ctx)
 			if err != nil {
-				objs <- nil
+				send(nil)
 				return
 			}
 
@@ -138,13 +149,13 @@ func (t *redisStore) ListAll(ctx context.Context, prefix, marker string, followL
 				if intCmd, ok := cmd.(*redis.IntCmd); ok {
 					size, err := intCmd.Result()
 					if err != nil {
-						objs <- nil
+						send(nil)
 						return
 					}
 					if size == 0 {
 						exist, err := t.rdb.Exists(ctx, keyList[start:end][idx]).Result()
 						if err != nil {
-							objs <- nil
+							send(nil)
 							return
 						}
 						if exist == 0 {
@@ -152,7 +163,9 @@ func (t *redisStore) ListAll(ctx context.Context, prefix, marker string, followL
 						}
 					}
 					// FIXME: mtime
-					objs <- &obj{keyList[start:end][idx], size, now, strings.HasSuffix(keyList[start:end][idx], "/"), "", ""}
+					if !send(&obj{keyList[start:end][idx], size, now, strings.HasSuffix(keyList[start:end][idx], "/"), "", ""}) {
+						return
+					}
 				}
 			}
 		}

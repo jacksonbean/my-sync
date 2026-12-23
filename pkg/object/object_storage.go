@@ -247,6 +247,55 @@ func (l *listThread) reset() {
 	l.hasMore = false
 }
 
+// forwardListAll copies objects from in to out. It stops when in closes or ctx
+// is canceled. On cancellation out is closed immediately and any remaining
+// values are drained from in, so a producer that does not select on ctx itself
+// is not left blocked on a send forever.
+func forwardListAll(ctx context.Context, in <-chan Object, out chan Object, transform func(Object) Object) {
+	closed := false
+	closeOut := func() {
+		if !closed {
+			closed = true
+			close(out)
+		}
+	}
+	defer closeOut()
+	for {
+		select {
+		case o, ok := <-in:
+			if !ok {
+				return
+			}
+			if transform != nil {
+				o = transform(o)
+			}
+			select {
+			case out <- o:
+			case <-ctx.Done():
+				closeOut()
+				for range in {
+				}
+				return
+			}
+		case <-ctx.Done():
+			closeOut()
+			for range in {
+			}
+			return
+		}
+	}
+}
+
+// sendListObject sends obj to out unless ctx is canceled first.
+func sendListObject(ctx context.Context, out chan<- Object, obj Object) bool {
+	select {
+	case out <- obj:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
 	marker := start
 	if start != "" && strings.HasPrefix(start, prefix) {
@@ -268,6 +317,19 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 		var err error
 		var errFlag atomic.Bool // 与 err 配套，供 worker goroutine 无锁检查
 		threads := make([]listThread, concurrent)
+		// Any return from walk (normal completion, --end, context cancellation
+		// or a listing error) must wake and stop every worker started for this
+		// frame. Otherwise workers waiting on t.ready for directories that the
+		// consumer never reaches would stay blocked forever.
+		defer func() {
+			errFlag.Store(true)
+			for c := 0; c < concurrent; c++ {
+				t := &threads[c]
+				t.Lock()
+				t.cond.Signal()
+				t.Unlock()
+			}
+		}()
 		for c := 0; c < concurrent; c++ {
 			t := &threads[c]
 			t.cond = utils.NewCond(t)
@@ -288,11 +350,14 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 					t.ready = true
 					t.cond.Signal()
 					for t.ready {
-						t.cond.WaitWithTimeout(time.Second)
 						if errFlag.Load() {
 							t.Unlock()
 							return
 						}
+						// Keep the timeout short: the consumer may return via
+						// --end/context cancellation, and a signal racing with the
+						// waiter must not leave this goroutine asleep for a second.
+						t.cond.WaitWithTimeout(time.Millisecond * 10)
 					}
 					t.Unlock()
 				}
@@ -320,6 +385,10 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			t := &threads[i%concurrent]
 			t.Lock()
 			for !t.ready {
+				if ctx.Err() != nil {
+					t.Unlock()
+					return ctx.Err()
+				}
 				t.cond.WaitWithTimeout(time.Millisecond * 10)
 			}
 			if t.err != nil {

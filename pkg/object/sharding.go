@@ -102,7 +102,12 @@ const maxResults = 10000
 // ListAll lists all keys that starts at marker from object storage.
 func ListAll(ctx context.Context, store ObjectStorage, prefix, marker string, followLink, sort bool) (<-chan Object, error) {
 	if ch, err := store.ListAll(ctx, prefix, marker, followLink); err == nil {
-		return ch, nil
+		// Proxy the returned channel so a producer that only closes on normal
+		// completion cannot block forever when the consumer stops early or ctx
+		// is canceled.
+		out := make(chan Object, maxResults)
+		go forwardListAll(ctx, ch, out, nil)
+		return out, nil
 	} else if !errors.Is(err, notSupported) {
 		return nil, err
 	}
@@ -128,11 +133,13 @@ func ListAll(ctx context.Context, store ObjectStorage, prefix, marker string, fo
 				key := obj.Key()
 				if sort && !first && key <= lastkey {
 					logger.Errorf("The keys are out of order: marker %q, last %q current %q", marker, lastkey, key)
-					out <- nil
+					sendListObject(ctx, out, nil)
 					return
 				}
 				lastkey = key
-				out <- obj
+				if !sendListObject(ctx, out, obj) {
+					return
+				}
 				first = false
 			}
 			if !hasMore {
@@ -145,14 +152,21 @@ func ListAll(ctx context.Context, store ObjectStorage, prefix, marker string, fo
 			var nextToken2 string
 			objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
 			for i := 0; err != nil; i++ {
+				if ctx.Err() != nil {
+					return
+				}
 				if i >= 10 {
 					logger.Errorf("Fail to list: %s, give up after %d retries", err.Error(), i)
-					out <- nil
+					sendListObject(ctx, out, nil)
 					return
 				}
 				logger.Warnf("Fail to list: %s, retry again", err.Error())
 				// slow down
-				time.Sleep(time.Millisecond * 100)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Millisecond * 100):
+				}
 				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
 			}
 			nextToken = nextToken2
@@ -182,13 +196,25 @@ func (s *nextObjects) Pop() interface{} {
 }
 
 func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan Object, error) {
+	listCtx, cancel := context.WithCancel(ctx)
 	heads := &nextObjects{make([]nextKey, 0)}
 	for i := range s.stores {
-		ch, err := ListAll(ctx, s.stores[i], prefix, marker, followLink, true)
+		ch, err := ListAll(listCtx, s.stores[i], prefix, marker, followLink, true)
 		if err != nil {
+			cancel()
 			return nil, fmt.Errorf("list %s: %s", s.stores[i], err)
 		}
-		first := <-ch
+		var first Object
+		var ok bool
+		select {
+		case first, ok = <-ch:
+		case <-listCtx.Done():
+			cancel()
+			return nil, listCtx.Err()
+		}
+		if !ok {
+			continue
+		}
 		if first != nil {
 			heads.Push(nextKey{first, ch})
 		}
@@ -197,15 +223,26 @@ func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink
 
 	out := make(chan Object, 1000)
 	go func() {
+		defer cancel()
+		defer close(out)
 		for heads.Len() > 0 {
 			n := heap.Pop(heads).(nextKey)
-			out <- n.o
-			o := <-n.ch
-			if o != nil {
+			select {
+			case out <- n.o:
+			case <-listCtx.Done():
+				return
+			}
+			var o Object
+			var ok bool
+			select {
+			case o, ok = <-n.ch:
+			case <-listCtx.Done():
+				return
+			}
+			if ok && o != nil {
 				heap.Push(heads, nextKey{o, n.ch})
 			}
 		}
-		close(out)
 	}()
 	return out, nil
 }

@@ -316,15 +316,12 @@ func (e *chunkedEncrypted) ListAll(ctx context.Context, prefix, marker string, f
 		return nil, err
 	}
 	out := make(chan Object, 1000)
-	go func() {
-		defer close(out)
-		for o := range ch {
-			if o != nil && !o.IsDir() {
-				o = withSize(o, e.calcPlainSize(o.Size()))
-			}
-			out <- o
+	go forwardListAll(ctx, ch, out, func(o Object) Object {
+		if o != nil && !o.IsDir() {
+			o = withSize(o, e.calcPlainSize(o.Size()))
 		}
-	}()
+		return o
+	})
 	return out, nil
 }
 
