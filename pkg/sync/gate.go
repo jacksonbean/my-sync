@@ -347,6 +347,13 @@ func (b *GateRecordBuffer) Close() error {
 	return b.Flush()
 }
 
+// gateMtime 把 mtime 截断到整秒，与 firstGate 的比较口径、gate 表 DATETIME 列的
+// 精度保持一致。MySQL 写 DATETIME 时会四舍五入小数秒，直接写原始 mtime 会让
+// 亚秒 mtime（本地文件系统）的第一层门卫永远命中不了。
+func gateMtime(t time.Time) time.Time {
+	return t.Truncate(time.Second)
+}
+
 // -------------------- 与现有 worker 的集成：记录成功状态 --------------------
 
 // RecordSuccess 在对象成功同步后，构造一条 DB 记录并加入缓冲。
@@ -358,7 +365,7 @@ func RecordSuccess(buf *GateRecordBuffer, obj object.Object, targetSize int64) {
 	}
 	buf.Add(&sync_db.SyncRecordV2{
 		Key:         obj.Key(),
-		SourceMtime: obj.Mtime(),
+		SourceMtime: gateMtime(obj.Mtime()),
 		SourceSize:  obj.Size(),
 		TargetSize:  targetSize,
 		Status:      "success",
@@ -380,7 +387,7 @@ func RecordFailure(buf *GateRecordBuffer, obj object.Object, err error, targetSi
 	}
 	buf.Add(&sync_db.SyncRecordV2{
 		Key:         obj.Key(),
-		SourceMtime: obj.Mtime(),
+		SourceMtime: gateMtime(obj.Mtime()),
 		SourceSize:  obj.Size(),
 		TargetSize:  targetSize,
 		Status:      "failed",
@@ -400,7 +407,7 @@ func RecordSkip(buf *GateRecordBuffer, obj object.Object, targetSize int64) {
 	diff := targetSize != 0 && obj.Size() != targetSize
 	buf.Add(&sync_db.SyncRecordV2{
 		Key:         obj.Key(),
-		SourceMtime: obj.Mtime(),
+		SourceMtime: gateMtime(obj.Mtime()),
 		SourceSize:  obj.Size(),
 		TargetSize:  targetSize,
 		Diff:        diff,
@@ -424,7 +431,7 @@ func RecordSrcUpdated(buf *GateRecordBuffer, obj object.Object, rec *sync_db.Syn
 	}
 	buf.Add(&sync_db.SyncRecordV2{
 		Key:         obj.Key(),
-		SourceMtime: rec.SourceMtime,
+		SourceMtime: gateMtime(rec.SourceMtime),
 		SourceSize:  rec.SourceSize,
 		TargetSize:  0,
 		Diff:        true,

@@ -51,6 +51,20 @@ func (SyncRecordV2) TableName() string {
 	return "sync_records_v2"
 }
 
+// NormalizeForStorage 把 source_mtime 截断到整秒再落库。
+//
+// source_mtime 列是 DATETIME（无小数秒）。MySQL 写入带小数秒的值时会**四舍五入**
+// 而不是截断：11:43:29.676 会被存成 11:43:30，而 firstGate 是按「截断到秒」比较的，
+// 于是这类对象永远判为「mtime 变了」——第一层快速门卫对本地文件系统（亚秒 mtime）
+// 永远命中不了，每轮增量都退化成全量目标端 Head，gate 行还会被改写成 skipped。
+// 写库前统一截断，保证库里的基线与 firstGate 的比较口径一致。
+func (r *SyncRecordV2) NormalizeForStorage() {
+	if r == nil {
+		return
+	}
+	r.SourceMtime = r.SourceMtime.Truncate(time.Second)
+}
+
 // KeyHash 返回对象 key 的 MD5 hex（32 字节定长），作为表中的 key_hash 列值。
 // 查询与写入都必须通过它，而不是直接对 key 建索引（兼容老版本 MySQL 的 767 字节索引上限）。
 func KeyHash(key string) string {

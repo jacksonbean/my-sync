@@ -188,6 +188,7 @@ func (s *mysqlGateService) BatchSaveRecords(recs []*SyncRecordV2) error {
 }
 
 func (s *mysqlGateService) upsertOne(rec *SyncRecordV2) error {
+	rec.NormalizeForStorage()
 	query := fmt.Sprintf("INSERT INTO `%s` (key_hash, `key`, source_mtime, source_size, target_size, diff, status, error_msg, updated_at)\n\t\tVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n\t\tON DUPLICATE KEY UPDATE\n\t\t\tsource_mtime = VALUES(source_mtime),\n\t\t\tsource_size = VALUES(source_size),\n\t\t\ttarget_size = VALUES(target_size),\n\t\t\tdiff = VALUES(diff),\n\t\t\tstatus = VALUES(status),\n\t\t\terror_msg = VALUES(error_msg),\n\t\t\tupdated_at = VALUES(updated_at)", s.table)
 	_, err := s.db.Exec(query, KeyHash(rec.Key), rec.Key, rec.SourceMtime, rec.SourceSize, rec.TargetSize, boolToInt(rec.Diff), rec.Status, rec.ErrorMsg, rec.UpdatedAt)
 	return err
@@ -213,6 +214,7 @@ func (s *mysqlGateService) upsertChunk(recs []*SyncRecordV2) error {
 	sb.WriteString(fmt.Sprintf("INSERT INTO `%s` (key_hash, `key`, source_mtime, source_size, target_size, diff, status, error_msg, updated_at) VALUES ", s.table))
 	args := make([]interface{}, 0, len(recs)*9)
 	for j, rec := range recs {
+		rec.NormalizeForStorage()
 		if j > 0 {
 			sb.WriteString(",")
 		}
@@ -405,6 +407,7 @@ func (s *sqliteGateService) BatchSaveRecords(recs []*SyncRecordV2) error {
 }
 
 func (s *sqliteGateService) upsertOne(rec *SyncRecordV2) error {
+	rec.NormalizeForStorage()
 	query := fmt.Sprintf(`INSERT INTO %s ("key", source_mtime, source_size, target_size, diff, status, error_msg, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT("key") DO UPDATE SET
@@ -439,6 +442,7 @@ func (s *sqliteGateService) upsertChunk(recs []*SyncRecordV2) error {
 	sb.WriteString(fmt.Sprintf("INSERT INTO %s (\"key\", source_mtime, source_size, target_size, diff, status, error_msg, updated_at) VALUES ", s.table))
 	args := make([]interface{}, 0, len(recs)*8)
 	for j, rec := range recs {
+		rec.NormalizeForStorage()
 		if j > 0 {
 			sb.WriteString(",")
 		}

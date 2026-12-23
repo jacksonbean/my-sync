@@ -1930,8 +1930,15 @@ cp juicefs README.md "dist/$NAME/"
 - **对象层取消不再泄漏**：`ListAllWithDelimiter` 的 per-walk worker 在 context 取消 / `--end`
   返回时都会退出；`withPrefix` / `chunkedEncrypted` / `redis` / `sharding` 的 `ListAll`
   发送都监听 context，取消后不会留下阻塞的 sender。
-- 相关回归：`pkg/object/list_cancel_test.go`、`pkg/sync/checkpoint_marker_test.go`，
-  以及本轮新增的 review 回归测试。
+- **gate 基线 mtime 统一截断到整秒**：gate 表的 `source_mtime` 是 DATETIME（无小数秒），
+  MySQL 写入带小数秒的值会**四舍五入**（`11:43:29.676` → `11:43:30`），而 `firstGate`
+  按「截断到秒」比较——于是本地文件系统这类亚秒 mtime 的源，第一层快速门卫**永远命中不了**：
+  每轮增量都退化成全量目标端 Head，gate 行还会被第二层改写成 `skipped`（连带 `dst_missing`
+  检测失效）。现在写 gate 记录前统一截断到整秒（`gateMtime` + `SyncRecordV2.NormalizeForStorage`）。
+  旧库里被四舍五入过的行会在下一次经过第二层时自动改写成正确基线（一轮自愈）。
+  单测 `TestGateRecordsTruncateSourceMtime`、`TestFirstGateHitsWithTruncatedBaseline`。
+- 相关回归：`pkg/object/list_cancel_test.go`、`pkg/sync/checkpoint_marker_test.go`、
+  `pkg/sync/review_fixes_test.go`、`pkg/sync/gate_mtime_precision_test.go`。
 
 ### 历史修复摘记（2026-06 审查）
 
