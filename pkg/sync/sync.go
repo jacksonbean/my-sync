@@ -617,6 +617,9 @@ func calObjChksum(objStor object.ObjectStorage, key string, abort chan struct{},
 }
 
 func compObjPartBinary(src, dst object.ObjectStorage, key string, abort chan struct{}, offset, length int64) error {
+	if length < 0 {
+		return fmt.Errorf("invalid negative checksum length %d for %s", length, key)
+	}
 	if limiter != nil {
 		limiter.Wait(length)
 	}
@@ -664,6 +667,12 @@ func compObjPartBinary(src, dst object.ObjectStorage, key string, abort chan str
 }
 
 func compObjBinary(src, dst object.ObjectStorage, key string, abort chan struct{}, obj object.Object) (bool, error) {
+	if obj.Size() < 0 {
+		// 正常情况下 marker 已被 withoutSize 去掉；走到这里说明对象大小已损坏
+		// （例如旧版本 checkpoint 把 -4 直接反序列化成普通 size）。绝不能把
+		// 负长度循环成 0 字节比较后返回 equal，否则 --check-all 会静默漏检。
+		return false, fmt.Errorf("invalid negative object size %d for checksum: %s", obj.Size(), key)
+	}
 	var err error
 	if obj.Size() < maxBlock {
 		err = compObjPartBinary(src, dst, key, abort, 0, obj.Size())
@@ -1665,6 +1674,64 @@ func withoutSize(o object.Object) object.Object {
 		return w.File
 	}
 	return o
+}
+
+// checkpointSizeMarkerField 是 checkpoint 里专门保存 sync 内部 size 标记的字段：
+// -4 = markChecksum（待 checksum 校验任务），-2 = markDeleteDst（待删除任务）。
+// 这两个标记靠 objWithSize/fileWithSize 包装并把 Size() 改成负数实现，但 checkpoint
+// 只能存 key/size/mtime 这类标量；不单独保存 marker 的话，恢复后会丢掉原对象 size，
+// 甚至让 compObjBinary 把负长度当成 0 字节相等（--check-all 静默漏检）。
+const checkpointSizeMarkerField = "size_marker"
+
+// marshalCheckpointObject 在 object.MarshalObject 基础上保存 size 标记包装的
+// 原始对象大小和 marker，供 checkpoint 续跑时还原。
+func marshalCheckpointObject(obj object.Object) map[string]interface{} {
+	m := object.MarshalObject(obj)
+	var marker int64
+	var base object.Object
+	switch w := obj.(type) {
+	case *objWithSize:
+		marker = w.nsize
+		base = w.Object
+	case *fileWithSize:
+		marker = w.nsize
+		base = w.File
+	default:
+		return m
+	}
+	m["size"] = base.Size()
+	m[checkpointSizeMarkerField] = marker
+	return m
+}
+
+// unmarshalCheckpointObject 与 marshalCheckpointObject 配对。旧 checkpoint 若只留下
+// 负 size、没有 size_marker 字段，会按普通对象恢复；后续 checkSum 的负长度保护会
+// 报错而不是伪判 equal（不会静默漏检）。
+func unmarshalCheckpointObject(m map[string]interface{}) object.Object {
+	obj := object.UnmarshalObject(m)
+	if obj == nil {
+		return nil
+	}
+	if marker, ok := checkpointSizeMarker(m); ok {
+		return withSize(obj, marker)
+	}
+	return obj
+}
+
+func checkpointSizeMarker(m map[string]interface{}) (int64, bool) {
+	switch v := m[checkpointSizeMarkerField].(type) {
+	case float64:
+		return int64(v), true
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
 }
 
 var dstDelayDelMu sync.Mutex

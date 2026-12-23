@@ -1880,6 +1880,19 @@ cp juicefs README.md "dist/$NAME/"
   `TestHierarchicalListingSuccess`、`TestHierarchicalListingErrorDoesNotLeakWorkers`、
   `TestFileLimitCleansListing`、`TestSignalHandlerStopsAfterSync`。
 
+### 2026-12-23 复审修复
+
+- **checkpoint 保留 size 标记包装**：`--check-all` 的 `markChecksum`（-4）和
+  `markDeleteDst`（-2）用 `objWithSize`/`fileWithSize` 的 `Size()` 哨兵传递；旧 checkpoint
+  只保存了被改过的 `size`，恢复后包装丢失，`--check-all` 续跑会用长度 -4 走
+  `compObjPartBinary` 的零次循环而伪判 `equal`、记 skipped 并 exit 0。
+  现在 checkpoint 额外保存原始 `size` 与 `size_marker`，恢复时重新包上 `withSize`；
+  `compObjBinary` / `compObjPartBinary` 对负长度直接报错，旧损坏 checkpoint 会 failed，
+  不再静默漏检。
+  单测 `TestCheckpointSerializationPreservesSizeMarkers`、
+  `TestCheckAllCheckpointResumePendingMarkChecksum`、
+  `TestCompObjBinaryRejectsNegativeSize`。
+
 ### 历史修复摘记（2026-06 审查）
 
 - `listAll` 通道缓冲 1000 → `maxResults*3`（适配亿级 listing）
