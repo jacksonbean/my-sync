@@ -323,6 +323,27 @@ func maskStorageURL(s fmt.Stringer) string {
 var outputCSV *csv.Writer
 var outputCSVFile *os.File
 
+// csvWriteErr remembers the first CSV write error. scan/scan-single 以前完全忽略
+// csv.Writer.Write 的返回值，磁盘写满时会留下截断的 --output 文件却 exit 0。
+var csvWriteErr error
+
+// writeCSV writes one record to the CSV output (if any) and remembers the first error.
+func writeCSV(rec ...string) {
+	if outputCSV == nil || csvWriteErr != nil {
+		return
+	}
+	if err := outputCSV.Write(rec); err != nil {
+		csvWriteErr = err
+	}
+}
+
+func csvError() error {
+	if csvWriteErr == nil {
+		return nil
+	}
+	return fmt.Errorf("failed to write CSV output: %w", csvWriteErr)
+}
+
 func incrTotal(n int64) {
 	totalHandled.Add(n)
 }
@@ -378,10 +399,12 @@ func listAll(lctx context.Context, store object.ObjectStorage, prefix, start, en
 
 	// As the result of object storage's List method doesn't include the marker key,
 	// we try List the marker key separately.
+	startEmitted := false
 	if includeStart && start != "" && strings.HasPrefix(start, prefix) {
 		if obj, err := store.Head(lctx, start); err == nil {
 			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
 			out <- obj
+			startEmitted = true
 		}
 	}
 
@@ -409,7 +432,41 @@ func listAll(lctx context.Context, store object.ObjectStorage, prefix, start, en
 
 	objs, hasMore, nextToken, err := store.List(lctx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, utils.ErrNotSUP) {
-		return object.ListAllWithDelimiter(lctx, store, prefix, start, end, followLink)
+		// 不能直接返回新的 channel：上面 Head(start) 得到的 start 对象已经放进 out，
+		// 直接 return 会把它丢掉；另外 ListAllWithDelimiter 对带 "/" 的 start 也会
+		// 自己列出 start，需要去重。统一把 fallback 流泵回 out：
+		//   - start 已经由 Head 放入 out，或 includeStart=false 时，fallback 里的
+		//     start 必须跳过（否则重复 / checkpoint 续跑会重处理 start）；
+		//   - 其余对象按序送入 out，保持原 channel 语义。
+		ch, err := object.ListAllWithDelimiter(lctx, store, prefix, start, end, followLink)
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer close(out)
+			for obj := range ch {
+				if obj == nil {
+					select {
+					case out <- nil:
+					case <-lctx.Done():
+					}
+					return
+				}
+				key := obj.Key()
+				if start != "" && ((key == start && (startEmitted || !includeStart)) || key < start) {
+					continue
+				}
+				if end != "" && key > end {
+					break
+				}
+				select {
+				case out <- obj:
+				case <-lctx.Done():
+					return
+				}
+			}
+		}()
+		return out, nil
 	}
 	if err != nil {
 		logger.Errorf("Can't list %s: %s", store, err.Error())
@@ -1517,12 +1574,37 @@ func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Con
 						logger.Warnf("Update mtime of %s: %s", key, err)
 					}
 				}
-				copied.Increment()
-				if syncDbService != nil {
-					recordSyncObject(syncDbJobID, key, obj.Size(), time.Now(), sync_db.StatusCopied, "")
+				// --delete-src-after 的源端删除必须先于“成功”审计与 gate 记录：
+				// 删除失败时对象整体按 failed 处理（明细写 failed、gate 不写 success、
+				// checkpoint 保留为 failed），否则 job 报 failed 而明细/gate 却写
+				// copied/success，下一轮第一层门卫还会 GateSkip 掉它，失败彻底消失。
+				var delErr error
+				if config.DeleteSrcAfter {
+					if obj.IsDir() {
+						srcDelayDelMu.Lock()
+						srcDelayDel = append(srcDelayDel, key)
+						srcDelayDelMu.Unlock()
+					} else {
+						delErr = deleteObj(src, key, false)
+					}
 				}
-				if gateBuf != nil {
-					RecordSuccess(gateBuf, obj, 0)
+				if delErr != nil {
+					// deleteObj 已经 failed.Increment() 并打了日志。
+					taskErr = delErr
+					if syncDbService != nil {
+						recordSyncObject(syncDbJobID, key, obj.Size(), time.Now(), sync_db.StatusFailed, delErr.Error())
+					}
+					if gateBuf != nil {
+						RecordFailure(gateBuf, obj, delErr, 0)
+					}
+				} else {
+					copied.Increment()
+					if syncDbService != nil {
+						recordSyncObject(syncDbJobID, key, obj.Size(), time.Now(), sync_db.StatusCopied, "")
+					}
+					if gateBuf != nil {
+						RecordSuccess(gateBuf, obj, 0)
+					}
 				}
 			} else if errors.Is(err, utils.ErrSkipped) {
 				skipped.Increment()
@@ -1538,15 +1620,6 @@ func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Con
 				}
 				if gateBuf != nil {
 					RecordFailure(gateBuf, obj, err, 0)
-				}
-			}
-			if taskErr == nil && config.DeleteSrcAfter {
-				if obj.IsDir() {
-					srcDelayDelMu.Lock()
-					srcDelayDel = append(srcDelayDel, key)
-					srcDelayDelMu.Unlock()
-				} else {
-					taskErr = deleteObj(src, key, false)
 				}
 			}
 		}
@@ -1744,13 +1817,30 @@ func handleExtraObject(tasks chan<- object.Object, dstobj object.Object, config 
 		return false
 	}
 	incrTotal(1)
-	if !config.DeleteDst || !config.Dirs && dstobj.IsDir() || atomic.LoadInt64(&config.Limit) == 0 {
+	if !config.DeleteDst || !config.Dirs && dstobj.IsDir() {
 		logger.Debug("Ignore extra object", dstobj.Key())
 		extra.Increment()
 		extraBytes.IncrInt64(dstobj.Size())
 		return false
 	}
-	config.LimitDecr()
+	if atomic.LoadInt64(&config.Limit) == 0 {
+		logger.Debug("Ignore extra object after reaching --limit", dstobj.Key())
+		extra.Increment()
+		extraBytes.IncrInt64(dstobj.Size())
+		return false
+	}
+	// --limit 计的是本轮实际处理的对象（源对象 + 真正发生删除的 extra），
+	// 必须和源对象使用同一个原子 claim 入口，否则：
+	//   - 先为源对象扣到 0，再处理 extra 时又扣成 -1 → 负数被当作 unlimited；
+	//   - 并发 producer 的 Load==0 检查与无条件 LimitDecr 之间是 check-then-act 竞态。
+	// 如果额度已经耗尽，只把该 extra 记作 extra（不删除），并让当前 producer
+	// 停止，避免继续扫描或丢掉已经占用的额度。
+	if !claimLimit(config) {
+		logger.Debug("Ignore extra object after reaching --limit", dstobj.Key())
+		extra.Increment()
+		extraBytes.IncrInt64(dstobj.Size())
+		return true
+	}
 	if dstobj.IsDir() {
 		dstDelayDelMu.Lock()
 		dstDelayDel = append(dstDelayDel, dstobj.Key())
@@ -1809,7 +1899,8 @@ func startSingleProducer(tasks chan<- object.Object, src, dst object.ObjectStora
 	return err
 }
 
-func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstkeys <-chan object.Object, config *Config, checkpointMgr *CheckpointManager, prefix string) (retErr error) {
+func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstkeys <-chan object.Object, config *Config, checkpointMgr *CheckpointManager, prefix string, restoring ...bool) (retErr error) {
+	restoreMode := len(restoring) > 0 && restoring[0]
 	produceDone := make(chan struct{})
 	defer close(produceDone)
 	srckeys = filter(srckeys, config.rules, config, produceDone)
@@ -1835,7 +1926,7 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 	var dstobj object.Object
 
 	defer func() {
-		if checkpointMgr != nil && retErr == nil {
+		if checkpointMgr != nil && retErr == nil && !restoreMode {
 			checkpointMgr.MarkListDone(prefix)
 		}
 	}()
@@ -1846,7 +1937,13 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 	skipItAs := func(obj object.Object, status sync_db.ObjectStatus, errMsg string) {
 		untrackScannedKey(obj.Key())
 		if checkpointMgr != nil {
-			checkpointMgr.UpdateLastListedKey(prefix, obj)
+			if restoreMode {
+				// 该 key 来自 checkpoint pending/failed；直接重新判门卫后跳过，
+				// 必须从 pending 里移除，否则续跑会永远重试同一批 skip 对象。
+				checkpointMgr.MarkCompleted(obj.Key())
+			} else {
+				checkpointMgr.UpdateLastListedKey(prefix, obj)
+			}
 			if status == sync_db.StatusDstMissing || status == sync_db.StatusSrcUpdated {
 				// 未解决的告警必须跨 checkpoint 续跑持续存在；下次续跑会取出来
 				// 重新经过 gate 判定（不能只依赖内存计数器）。
@@ -1876,9 +1973,62 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 
 	sendTask := func(obj object.Object) {
 		if checkpointMgr != nil {
-			checkpointMgr.AddPendingKey(prefix, obj)
+			if restoreMode {
+				checkpointMgr.AddPendingKeyKeepCursor(prefix, obj)
+			} else {
+				checkpointMgr.AddPendingKey(prefix, obj)
+			}
 		}
 		tasks <- obj
+	}
+
+	// gateSend / gateSkipped / gateHeadFailed 统一第二层门卫的三种结局，
+	// 让“目标端 listing 里有这个 key”和“listing 里没有、但实时 Head 发现存在”
+	// 两条路径走完全相同的裁决与落库逻辑。
+	gateSend := func(obj object.Object) {
+		if config.CheckAll { // two objects are likely the same
+			sendTask(withSize(obj, markChecksum))
+		} else {
+			sendTask(obj)
+		}
+	}
+	gateSkipped := func(obj object.Object, targetSize int64) {
+		if gateBuf != nil && targetSize != 0 {
+			RecordSkip(gateBuf, obj, targetSize)
+		}
+		// 目标端大小与源不一致 = 源目内容已经分叉（目标端被外部改写）。
+		// 跳过本身是设计意图，但这件事以前只写进 gate 表的 diff 列、运行时
+		// 一条日志都不打，nohup 后台跑完只看到 skipped: N，看不出里面有分叉对象。
+		if targetSize != 0 && obj.Size() != targetSize {
+			recordGateDiffSkip(obj.Key(), obj.Size(), targetSize)
+		}
+		skipIt(obj)
+	}
+	// gateHeadFailed：第二层实时 Head 失败绝不能当成“目标端不存在”，否则会绕过
+	// 第二层保护覆盖目标端。按 failed 处理（退出码非 0、明细可查、gate 写 failed），
+	// 并写入 checkpoint 的 failed 集合，让续跑一定会重试这个 key。
+	gateHeadFailed := func(obj object.Object, headErr error) {
+		gateHeadErr := fmt.Errorf("second gate: head destination %s: %w", obj.Key(), headErr)
+		logger.Errorf("%s", gateHeadErr)
+		if failed != nil {
+			failed.Increment()
+		}
+		if syncDbService != nil {
+			recordSyncObject(syncDbJobID, obj.Key(), obj.Size(), time.Now(), sync_db.StatusFailed, gateHeadErr.Error())
+		}
+		if gateBuf != nil {
+			RecordFailure(gateBuf, obj, gateHeadErr, 0)
+		}
+		if checkpointMgr != nil {
+			if restoreMode {
+				checkpointMgr.MarkFailed(obj.Key())
+			} else {
+				checkpointMgr.AddPendingKey(prefix, obj)
+				checkpointMgr.MarkFailed(obj.Key())
+			}
+		}
+		untrackScannedKey(obj.Key())
+		incrHandled(1)
 	}
 
 	for gobj := range srcCh {
@@ -1888,30 +2038,15 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 		}
 
 		if !config.Dirs && obj.IsDir() && (!config.Links || !obj.IsSymlink()) {
-			if checkpointMgr != nil {
+			if checkpointMgr != nil && !restoreMode {
 				checkpointMgr.UpdateLastListedKey(prefix, obj)
 			}
 			logger.Debug("Ignore directory ", obj.Key())
 			continue
 		}
-		if atomic.LoadInt64(&config.Limit) >= 0 {
-			claimed := false
-			for {
-				cur := atomic.LoadInt64(&config.Limit)
-				if cur <= 0 {
-					return nil
-				}
-				if atomic.CompareAndSwapInt64(&config.Limit, cur, cur-1) {
-					claimed = true
-					break
-				}
-			}
-			if !claimed {
-				return nil
-			}
+		if atomic.LoadInt64(&config.Limit) == 0 {
+			return nil
 		}
-		incrTotal(1)
-		trackScannedKey(obj.Key())
 
 		if dstobj != nil && obj.Key() > dstobj.Key() {
 			if handleExtraObject(tasks, dstobj, config, checkpointMgr, prefix) {
@@ -1933,6 +2068,15 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 				dstobj = nil
 			}
 		}
+
+		// 先处理排序在当前源对象之前的 extra（它们会占用 --limit 名额），
+		// 然后才为当前源对象 claim 名额。顺序反过来时，extra 把额度用完会
+		// 让已经被扣过额度的源对象永远拿不到任务（记为 lost）。
+		if !claimLimit(config) {
+			return nil
+		}
+		incrTotal(1)
+		trackScannedKey(obj.Key())
 
 		// ========== 【第一层：DB 快速门卫】==========
 		// 必须先完成 src/dst key 对齐和 extra 处理，再做 GateSkip；否则
@@ -2002,6 +2146,28 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 				skipIt(obj)
 				continue
 			}
+			if gateActive && !config.ForceUpdate {
+				// 目标端 listing 快照里没有这个 key，但大桶 listing 可能已经跑了
+				// 几小时：应用完全可能在此期间往目标端写了同名对象。门卫模式下
+				// 必须实时 Head 一次再裁决，不能直接按“目标端不存在”覆盖新数据。
+				liveDst, notExists, headErr := headWithRetry(dst, obj.Key())
+				if headErr != nil {
+					gateHeadFailed(obj, headErr)
+					continue
+				}
+				if !notExists && liveDst != nil {
+					if config.IgnoreExisting {
+						skipIt(obj)
+						continue
+					}
+					if secondGate(obj, liveDst, config.ForceUpdate) == ActionSend {
+						gateSend(obj)
+					} else {
+						gateSkipped(obj, liveDst.Size())
+					}
+					continue
+				}
+			}
 			sendTask(obj)
 		} else { // obj.key == dstobj.key
 			if config.IgnoreExisting {
@@ -2019,24 +2185,7 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 				if !config.ForceUpdate {
 					liveDst, notExists, headErr := headWithRetry(dst, obj.Key())
 					if headErr != nil {
-						// Head 失败绝不能当成目标端不存在：那会绕过第二层保护并覆盖可能更新的数据。
-						// 按失败对象处理，让退出码非 0、明细可查，并写入 failed gate 记录。
-						gateHeadErr := fmt.Errorf("second gate: head destination %s: %w", obj.Key(), headErr)
-						logger.Errorf("%s", gateHeadErr)
-						if failed != nil {
-							failed.Increment()
-						}
-						if syncDbService != nil {
-							recordSyncObject(syncDbJobID, obj.Key(), obj.Size(), time.Now(), sync_db.StatusFailed, gateHeadErr.Error())
-						}
-						if gateBuf != nil {
-							RecordFailure(gateBuf, obj, gateHeadErr, 0)
-						}
-						if checkpointMgr != nil {
-							checkpointMgr.UpdateLastListedKey(prefix, obj)
-						}
-						untrackScannedKey(obj.Key())
-						incrHandled(1)
+						gateHeadFailed(obj, headErr)
 						dstobj = nil
 						continue
 					}
@@ -2057,23 +2206,10 @@ func produce(tasks chan<- object.Object, dst object.ObjectStorage, srckeys, dstk
 				// 启用双层门卫：第二层实时门卫裁决（保护目标端被外部修改的新数据）
 				action := secondGate(obj, gateDst, config.ForceUpdate)
 				if action == ActionSend {
-					if config.CheckAll { // two objects are likely the same
-						sendTask(withSize(obj, markChecksum))
-					} else {
-						sendTask(obj)
-					}
+					gateSend(obj)
 				} else {
 					// 被第二层门卫跳过（目标 mtime 更新，保护目标端）
-					if gateBuf != nil && targetSize != 0 {
-						RecordSkip(gateBuf, obj, targetSize)
-					}
-					// 目标端大小与源不一致 = 源目内容已经分叉（目标端被外部改写）。
-					// 跳过本身是设计意图，但这件事以前只写进 gate 表的 diff 列、运行时
-					// 一条日志都不打，nohup 后台跑完只看到 skipped: N，看不出里面有分叉对象。
-					if targetSize != 0 && obj.Size() != targetSize {
-						recordGateDiffSkip(obj.Key(), obj.Size(), targetSize)
-					}
-					skipIt(obj)
+					gateSkipped(obj, targetSize)
 				}
 			} else {
 				// 未启用门卫：使用 fork 原有的大小/Update 比较逻辑，
@@ -2441,8 +2577,25 @@ func restorePrefixFromCheckpoint(tasks chan<- object.Object, src, dst object.Obj
 
 	logger.Debugf("Restore prefix %q from checkpoint, restoreObjs: %d, listDone: %v", prefix, len(objs), listDone)
 	for _, obj := range objs {
-		incrTotal(1)
-		tasks <- obj
+		key := obj.Key()
+		// 不能把 checkpoint 里的旧 listing 快照直接投给 worker：那样会绕过
+		// 第一层/第二层 gate、--ignore-existing、--update 等策略。重新 Head 源
+		// 与目标端，经 produce 的完整判定后再决定 skip/send。
+		if err := produceSingleObjectAtPrefix(tasks, src, dst, key, prefix, true, config, checkpointMgr); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, errDirSuffix) {
+				logger.Infof("Pending checkpoint object %q no longer exists on source; clearing it", key)
+				checkpointMgr.MarkCompleted(key)
+				continue
+			}
+			logger.Errorf("Failed to re-check checkpoint object %q: %v", key, err)
+			if failed != nil {
+				failed.Increment()
+			}
+			if syncDbService != nil {
+				recordSyncObject(syncDbJobID, key, obj.Size(), time.Now(), sync_db.StatusFailed, err.Error())
+			}
+			checkpointMgr.MarkFailed(key)
+		}
 	}
 
 	if !listDone {
@@ -2469,8 +2622,21 @@ func restoreFileFromCheckpoint(tasks chan<- object.Object, src, dst object.Objec
 	}
 	logger.Debugf("Restore files-from key %q from checkpoint, restoreObjs: %d, listDone: %v", key, len(objs), listDone)
 	for _, obj := range objs {
-		incrTotal(1)
-		tasks <- obj
+		if err := produceSingleObjectAtPrefix(tasks, src, dst, obj.Key(), key, true, config, checkpointMgr); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, errDirSuffix) {
+				logger.Infof("Pending checkpoint object %q no longer exists on source; clearing it", obj.Key())
+				checkpointMgr.MarkCompleted(obj.Key())
+				continue
+			}
+			logger.Errorf("Failed to re-check checkpoint object %q: %v", obj.Key(), err)
+			if failed != nil {
+				failed.Increment()
+			}
+			if syncDbService != nil {
+				recordSyncObject(syncDbJobID, obj.Key(), obj.Size(), time.Now(), sync_db.StatusFailed, err.Error())
+			}
+			checkpointMgr.MarkFailed(obj.Key())
+		}
 	}
 	if listDone {
 		return true, nil
@@ -2591,6 +2757,14 @@ var ignoreFiles int64
 var errDirSuffix = errors.New("directory entry has no trailing slash")
 
 func produceSingleObject(tasks chan<- object.Object, src, dst object.ObjectStorage, key string, config *Config, checkpointMgr *CheckpointManager) error {
+	return produceSingleObjectAtPrefix(tasks, src, dst, key, key, false, config, checkpointMgr)
+}
+
+// produceSingleObjectAtPrefix re-evaluates one exact source key through the normal
+// produce pipeline (first gate + live destination Head + selection policies). It is
+// used by checkpoint restore for pending/failed keys so they are not blindly
+// enqueued to workers as stale listing snapshots.
+func produceSingleObjectAtPrefix(tasks chan<- object.Object, src, dst object.ObjectStorage, key, prefix string, restoring bool, config *Config, checkpointMgr *CheckpointManager) error {
 	obj, err := src.Head(ctx, key)
 	if err != nil {
 		logger.Warnf("head %s from %s: %s", key, src, err)
@@ -2609,7 +2783,7 @@ func produceSingleObject(tasks chan<- object.Object, src, dst object.ObjectStora
 		}
 		close(dstkeys)
 		logger.Debugf("produce single key %s", key)
-		return produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, key)
+		return produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix, restoring)
 	} else {
 		logger.Warnf("head %s from %s: %s", key, dst, e)
 		err = e
@@ -2664,6 +2838,7 @@ func recheckUnresolvedObjects(tasks chan<- object.Object, src, dst object.Object
 }
 
 func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, listDepth int, config *Config, checkpointMgr *CheckpointManager) error {
+	checkpointMgr.EnsurePrefixState(prefix, listDepth)
 	config.concurrentList <- 1
 	defer func() {
 		<-config.concurrentList
@@ -2680,6 +2855,10 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		return startSingleProducer(tasks, src, dst, prefix, config, checkpointMgr)
 	}
 
+	listCtx, cancelList := context.WithCancel(ctx)
+	// 首次 List 都成功前不消费 commonPrefix，避免 source 已经派发子 prefix、
+	// dst 才报 ErrNotSUP 时子 producer 已开始复制，随后 fallback 单线程又重复处理。
+	dispatchEnabled := make(chan struct{})
 	commonPrefix := make(chan object.Object, 1000)
 	done := make(chan bool)
 	go func() {
@@ -2688,6 +2867,11 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		processing := make(map[string]bool)
 		var wg sync.WaitGroup
 		defer wg.Wait()
+		select {
+		case <-dispatchEnabled:
+		case <-listCtx.Done():
+			return
+		}
 		for c := range commonPrefix {
 			mu.Lock()
 			if processing[c.Key()] {
@@ -2726,7 +2910,6 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		}
 	}()
 
-	listCtx, cancelList := context.WithCancel(ctx)
 	var srckeys, dstkeys <-chan object.Object
 	// cleanup 必须在 produce 返回后执行（包括出错提前返回）：
 	// 先取消本轮 listCtx，让 listCommonPrefix 的挂起 List/发送尽快退出；
@@ -2790,6 +2973,7 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 		}
 	}
 	// sync returned objects
+	close(dispatchEnabled)
 	err = produce(tasks, dst, srckeys, dstkeys, config, checkpointMgr, prefix)
 	cleanup()
 	return err
@@ -2841,9 +3025,7 @@ func scanSingle(src object.ObjectStorage, config *Config) (retErr error) {
 		keyPrefix = object.GetPrefix(src)
 	}
 
-	if outputCSV != nil {
-		outputCSV.Write([]string{"source_key", "size", "storage_class", "source_mtime"})
-	}
+	writeCSV("source_key", "size", "storage_class", "source_mtime")
 
 	for obj := range srcObjects {
 		if obj == nil {
@@ -2870,15 +3052,16 @@ func scanSingle(src object.ObjectStorage, config *Config) (retErr error) {
 				SourceMtime:  obj.Mtime(),
 			})
 		}
-		if outputCSV != nil {
-			outputCSV.Write([]string{key, fmt.Sprintf("%d", obj.Size()), obj.StorageClass(), formatMtime(obj.Mtime())})
-		}
+		writeCSV(key, fmt.Sprintf("%d", obj.Size()), obj.StorageClass(), formatMtime(obj.Mtime()))
 
 		if total%10000 == 0 {
 			logger.Infof("Scanned %d objects...", total)
 		}
 	}
 
+	if err := csvError(); err != nil {
+		return err
+	}
 	logger.Infof("Single scan complete: %d objects in %s (%.0f objects/s)", total, time.Since(startTime), float64(total)/time.Since(startTime).Seconds())
 	return nil
 }
@@ -2894,13 +3077,13 @@ func scanOnlyCSV(src, dst object.ObjectStorage, config *Config) error {
 	if err != nil {
 		return fmt.Errorf("list destination: %w", err)
 	}
-	outputCSV.Write([]string{"source_key", "size", "status", "source_mtime", "target_mtime"})
+	writeCSV("source_key", "size", "status", "source_mtime", "target_mtime")
 
 	var total int64
 	startTime := time.Now()
 	rules := modeRules(config)
 	write := func(key string, size int64, status sync_db.ObjectStatus, srcMtime, dstMtime time.Time) {
-		outputCSV.Write([]string{key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
+		writeCSV(key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime))
 	}
 
 	var scanErr error
@@ -2961,6 +3144,9 @@ func scanOnlyCSV(src, dst object.ObjectStorage, config *Config) error {
 	if scanErr != nil {
 		return scanErr
 	}
+	if err := csvError(); err != nil {
+		return err
+	}
 	logger.Infof("Scan complete: %d objects written to CSV", total)
 	return nil
 }
@@ -3008,9 +3194,7 @@ func scanOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 
 	rules := modeRules(config)
 
-	if outputCSV != nil {
-		outputCSV.Write([]string{"source_key", "size", "status", "source_mtime", "target_mtime"})
-	}
+	writeCSV("source_key", "size", "status", "source_mtime", "target_mtime")
 
 	record := func(key string, size int64, status sync_db.ObjectStatus, isExtra bool, srcMtime, dstMtime time.Time) {
 		rec := sync_db.ObjectRecord{
@@ -3031,9 +3215,7 @@ func scanOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 		if syncDbService != nil {
 			_ = syncDbService.RecordObject(rec)
 		}
-		if outputCSV != nil {
-			outputCSV.Write([]string{key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime)})
-		}
+		writeCSV(key, fmt.Sprintf("%d", size), string(status), formatMtime(srcMtime), formatMtime(dstMtime))
 	}
 
 	// pull 从已排序的 channel 读取下一个对象；channel 关闭返回 ok=false，
@@ -3107,18 +3289,40 @@ func scanOnly(src, dst object.ObjectStorage, config *Config) (retErr error) {
 		return scanErr
 	}
 
+	if err := csvError(); err != nil {
+		return err
+	}
 	logger.Infof("Scan complete: %d objects (matches: %d, differs: %d, missing: %d, extra: %d) in %s",
 		total, matches, differs, missing, extras, time.Since(startTime))
 	return nil
 }
 
-// Sync syncs all the keys between to object storage
-func Sync(src, dst object.ObjectStorage, config *Config) error {
-	if config.CheckAll && config.Update {
-		return fmt.Errorf("--check-all cannot be used with --update: --check-all must verify every object against the checksum; --update could skip a newer destination before checksum verification")
-	}
+// resetPerRunState clears all package-level state that is initialized from a
+// Config/run. Sync is not safe for concurrent calls, but callers (tests,
+// embedded use, retry loops) do invoke it repeatedly in one process; without
+// this reset, progress bars, DB/CSV handles, limiter, delayed-delete lists,
+// and per-run counters from the previous call leak into the next run.
+func resetPerRunState(config *Config) {
 	preserveMeta = config.PreserveMeta
 	transformMeta = config.TransformMeta
+	totalHandled.Store(0)
+	ignoreFiles = 0
+	handled = nil
+	pending = nil
+	copied, copiedBytes = nil, nil
+	checked, checkedBytes = nil, nil
+	skipped, skippedBytes = nil, nil
+	excluded, excludedBytes = nil, nil
+	extra, extraBytes = nil, nil
+	deleted, failed = nil, nil
+	listedPrefix = nil
+	limiter = nil
+	outputCSV = nil
+	outputCSVFile = nil
+	csvWriteErr = nil
+	object.TryCFR = false
+	object.PutInplace = config.Inplace
+
 	scannedKeys = sync.Map{}
 	atomic.StoreInt64(&scannedKeysCount, 0)
 	atomic.StoreInt64(&dstMissingCount, 0)
@@ -3131,6 +3335,41 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 	gateSrcUpdatedSamples = nil
 	gateSrcUpdatedMu.Unlock()
 	atomic.StoreInt64(&gateFastSkipCount, 0)
+
+	dstDelayDelMu.Lock()
+	dstDelayDel = nil
+	dstDelayDelMu.Unlock()
+	srcDelayDelMu.Lock()
+	srcDelayDel = nil
+	srcDelayDelMu.Unlock()
+}
+
+// Sync syncs all the keys between to object storage
+func Sync(src, dst object.ObjectStorage, config *Config) (retErr error) {
+	if config.CheckAll && config.Update {
+		return fmt.Errorf("--check-all cannot be used with --update: --check-all must verify every object against the checksum; --update could skip a newer destination before checksum verification")
+	}
+	if config.ListThreads < 0 {
+		return fmt.Errorf("--list-threads must be >= 1, got %d", config.ListThreads)
+	}
+	if config.ListThreads == 0 {
+		// 兼容直接调用 Sync 的库调用方（CLI 会对显式 --list-threads 0 报错）；
+		// 0 不能让 concurrentList 变成无缓冲 channel，否则 startProducer 第一次
+		// 发送 concurrentList <- 1 就永久阻塞。
+		config.ListThreads = 1
+	}
+	if config.EnableCheckpoint && config.CheckpointInterval <= 0 {
+		return fmt.Errorf("--checkpoint-interval must be > 0 when --enable-checkpoint is set, got %s", config.CheckpointInterval)
+	}
+	resetPerRunState(config)
+	// Sync() 自己（或测试）装配的 DB service 在返回后不再属于本次调用；
+	// 清掉指针，避免下一次没有 --db 的调用误用上一次的 job/service。
+	// 这个 defer 在 syncExitFunc/scan defer 之后执行（LIFO），不会提前掐断
+	// 收尾阶段的明细 flush/EndJob。
+	defer func() {
+		syncDbService = nil
+		syncDbJobID = ""
+	}()
 
 	if config.DbDSN != "" && (config.Manager != "" || len(config.Workers) > 0) {
 		// 多进程模式下每个进程都会独立生成 job ID、建自己的明细表；worker 还总会把
@@ -3148,10 +3387,18 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 		outputCSV = csv.NewWriter(f)
 	}
 	defer func() {
-		if outputCSV != nil {
-			outputCSV.Flush()
-			outputCSVFile.Close()
+		if outputCSV == nil {
+			return
 		}
+		outputCSV.Flush()
+		if err := outputCSV.Error(); err != nil && retErr == nil {
+			retErr = fmt.Errorf("failed to flush CSV output %s: %w", config.OutputFile, err)
+		}
+		if err := outputCSVFile.Close(); err != nil && retErr == nil {
+			retErr = fmt.Errorf("failed to close CSV output %s: %w", config.OutputFile, err)
+		}
+		outputCSV = nil
+		outputCSVFile = nil
 	}()
 
 	// Initialize db service if configured

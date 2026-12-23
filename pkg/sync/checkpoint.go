@@ -338,7 +338,9 @@ func (m *CheckpointManager) Save(ckpt *Checkpoint) error {
 	// concurrently with json.Marshal (and previously mutated ckpt fields after
 	// releasing the lock, then raced with the marshal read).
 	snap := &Checkpoint{
-		Config:    ckpt.Config,
+		// Config 必须深拷贝：producer 在运行期间用 atomic 修改 Config.Limit，
+		// 直接把 live 指针交给 json.Marshal 会与之数据竞争。
+		Config:    ckpt.Config.SnapshotForCheckpoint(),
 		Stats:     ckpt.Stats,
 		UpdatedAt: ckpt.UpdatedAt,
 	}
@@ -508,6 +510,24 @@ func (m *CheckpointManager) GetOrCreatePrefixState(prefix string) *PrefixState {
 	}
 	m.checkpoint.PrefixState[prefix] = state
 	return state
+}
+
+// EnsurePrefixState records a prefix in the checkpoint before its listing starts.
+// Hierarchical listing only registers child prefixes when they are discovered;
+// the top-level prefix has no direct object to trigger AddPendingKey, so if the
+// run is interrupted before listing finishes, the root prefix would be absent
+// from the checkpoint and resume would silently skip unlisted root objects or
+// unregistered sibling prefixes.
+func (m *CheckpointManager) EnsurePrefixState(prefix string, listDepth int) {
+	if m == nil {
+		return
+	}
+	state := m.GetOrCreatePrefixState(prefix)
+	state.Lock()
+	if state.ListDepth < listDepth {
+		state.ListDepth = listDepth
+	}
+	state.Unlock()
 }
 
 func (m *CheckpointManager) updatePrefixState(prefix string, update func(*PrefixState)) {
@@ -767,6 +787,19 @@ func (m *CheckpointManager) AddPendingKey(prefix string, obj object.Object) {
 	m.updatePrefixState(prefix, func(state *PrefixState) {
 		state.PendingKeys[obj.Key()] = obj
 		state.LastListedKey = obj.Key()
+	})
+	m.TrackKey(obj.Key(), prefix)
+}
+
+// AddPendingKeyKeepCursor adds a key to PendingKeys without moving LastListedKey.
+// Used when re-checking restored checkpoint objects: they have already been listed,
+// so re-evaluating them through produce must not rewind the listing cursor.
+func (m *CheckpointManager) AddPendingKeyKeepCursor(prefix string, obj object.Object) {
+	if m == nil {
+		return
+	}
+	m.updatePrefixState(prefix, func(state *PrefixState) {
+		state.PendingKeys[obj.Key()] = obj
 	})
 	m.TrackKey(obj.Key(), prefix)
 }

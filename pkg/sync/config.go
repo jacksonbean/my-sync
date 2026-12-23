@@ -291,3 +291,71 @@ func NewConfigFromCli(c *cli.Context) *Config {
 
 	return cfg
 }
+
+// SnapshotForCheckpoint returns a copy of the Config that is safe to marshal
+// while producers concurrently mutate Limit with atomic operations. A struct
+// copy would read Limit non-atomically (data race with LimitDecr/CAS), so
+// Limit is loaded explicitly and every other field is copied by name.
+func (c *Config) SnapshotForCheckpoint() *Config {
+	if c == nil {
+		return nil
+	}
+	n := &Config{}
+	n.StorageClass = c.StorageClass
+	n.Start = c.Start
+	n.End = c.End
+	n.Threads = c.Threads
+	n.Update = c.Update
+	n.ForceUpdate = c.ForceUpdate
+	n.MaxFailure = c.MaxFailure
+	n.Dry = c.Dry
+	n.DeleteSrcAfter = c.DeleteSrcAfter
+	n.DeleteDst = c.DeleteDst
+	n.MatchFullPath = c.MatchFullPath
+	n.Dirs = c.Dirs
+	n.Exclude = c.Exclude
+	n.Include = c.Include
+	n.Existing = c.Existing
+	n.IgnoreExisting = c.IgnoreExisting
+	n.Links = c.Links
+	n.Inplace = c.Inplace
+	n.Limit = atomic.LoadInt64(&c.Limit)
+	n.Manager = c.Manager
+	n.Workers = c.Workers
+	n.ManagerAddr = c.ManagerAddr
+	n.ListThreads = c.ListThreads
+	n.ListDepth = c.ListDepth
+	n.BWLimit = c.BWLimit
+	n.TrafficControlURL = c.TrafficControlURL
+	n.NoHTTPS = c.NoHTTPS
+	n.Verbose = c.Verbose
+	n.Quiet = c.Quiet
+	n.CheckAll = c.CheckAll
+	n.CheckNew = c.CheckNew
+	n.CheckChange = c.CheckChange
+	n.MaxSize = c.MaxSize
+	n.MinSize = c.MinSize
+	n.MaxAge = c.MaxAge
+	n.MinAge = c.MinAge
+	n.StartTime = c.StartTime
+	n.EndTime = c.EndTime
+	n.Env = c.Env
+	n.FilesFrom = c.FilesFrom
+	n.FilesFromDigest = c.FilesFromDigest
+	n.Style = c.Style
+	n.EnableCheckpoint = c.EnableCheckpoint
+	n.CheckpointInterval = c.CheckpointInterval
+	n.CheckpointForceReset = c.CheckpointForceReset
+	n.CheckpointFile = c.CheckpointFile
+	n.PreserveMeta = c.PreserveMeta
+	n.TransformMeta = c.TransformMeta
+	n.DbDSN = c.DbDSN
+	n.GateMode = c.GateMode
+	n.Scan = c.Scan
+	n.ScanSingle = c.ScanSingle
+	n.OutputFile = c.OutputFile
+	n.FullKey = c.FullKey
+	n.DbRecordStatus = c.DbRecordStatus
+	n.Flatten = c.Flatten
+	return n
+}

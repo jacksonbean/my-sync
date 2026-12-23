@@ -600,6 +600,24 @@ func doSync(c *cli.Context) error {
 			}
 		}
 	}
+	if config.Scan || config.ScanSingle {
+		// scan / scan-single 只做双 List 归并对比（或单桶清单），不会按 --files-from
+		// 枚举、不会受 --limit / --max-failure 约束、也不会写 checkpoint。静默忽略
+		// 会让人以为"只扫 10 个对象"或"能断点续扫"，直接拒绝更安全。
+		for _, f := range []string{"files-from", "limit", "max-failure", "enable-checkpoint", "checkpoint-file", "checkpoint-force-reset", "checkpoint-interval"} {
+			if c.IsSet(f) {
+				return fmt.Errorf("--%s cannot be used with --scan/--scan-single: scan modes only compare listings and do not honor it", f)
+			}
+		}
+	}
+	if c.IsSet("list-threads") && c.Int("list-threads") < 1 {
+		// 0 会让 concurrentList 变成无缓冲 channel，startProducer 第一次发送就永久
+		// 阻塞；负数直接 make(chan) panic。
+		return fmt.Errorf("--list-threads must be >= 1, got %d", c.Int("list-threads"))
+	}
+	if c.Bool("enable-checkpoint") && c.Duration("checkpoint-interval") <= 0 {
+		return fmt.Errorf("--checkpoint-interval must be > 0 when --enable-checkpoint is set, got %s", c.Duration("checkpoint-interval"))
+	}
 	if c.Bool("dry") && (c.IsSet("db") || config.DbDSN != "") {
 		// --dry 承诺"不写任何东西"，但 --db 会让程序写两类持久化状态：
 		//   1. 两层 gate 的 gate 表 —— producer 侧的 RecordSkip 不受 worker 的 Dry 分支保护，
