@@ -3,6 +3,11 @@
 日期：2026-12-02
 测试环境：macOS（本机直装服务，非 Docker）
 
+> **历史测试报告，请勿作为当前操作手册**：本文记录的是 2026-12-02 当时的测试证据。
+> `--fix-meta` 后续已从代码中移除，当前版本传入该参数会报 `flag provided but not defined` 并非 0 退出；
+> 下文包含 `--fix-meta` 的命令与结果只代表历史版本，不能直接用于上线。当前行为以
+> [README](README.md) 和 [交付指南](juicefs-sync-delivery-guide.md) 为准。
+
 | 组件 | 版本/配置 |
 |------|-----------|
 | MySQL | 9.6.0，127.0.0.1:3307，独立 datadir（/tmp/nas_sim/mysql_data） |

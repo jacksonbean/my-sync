@@ -232,6 +232,9 @@ func generateCheckpointKey(src, dst string, config *Config) string {
 			fmt.Fprintf(h, "|meta:%v:%v|delete-src-after:%v|inplace:%v",
 				config.PreserveMeta, config.TransformMeta, config.DeleteSrcAfter, config.Inplace)
 		}
+		if config.StorageClass != "" {
+			fmt.Fprintf(h, "|storage-class:%s", config.StorageClass)
+		}
 		fmt.Fprintf(h, "|%v", config.MatchFullPath)
 		fmt.Fprintf(h, "|%s|%s", config.StartTime.Format(time.RFC3339), config.EndTime.Format(time.RFC3339))
 		fmt.Fprintf(h, "|%s|%s", strings.Join(config.Include, ","), strings.Join(config.Exclude, ","))
@@ -422,6 +425,10 @@ func (m *CheckpointManager) saveLocal(data []byte) error {
 // ValidateConfig checks if checkpoint config matches current config
 func (m *CheckpointManager) ValidateConfig(current *Config) bool {
 	old := m.checkpoint.Config
+	if old == nil || current == nil {
+		logger.Warnf("Checkpoint config mismatch: missing old or current config; starting fresh")
+		return false
+	}
 
 	// Must match fields
 	if old.Start != current.Start || old.End != current.End {
@@ -463,10 +470,11 @@ func (m *CheckpointManager) ValidateConfig(current *Config) bool {
 	}
 
 	if old.PreserveMeta != current.PreserveMeta || old.TransformMeta != current.TransformMeta ||
-		old.DeleteSrcAfter != current.DeleteSrcAfter || old.Inplace != current.Inplace {
-		logger.Warnf("Checkpoint config mismatch: metadata/inplace options, old: %v/%v/%v/%v, current: %v/%v/%v/%v",
-			old.PreserveMeta, old.TransformMeta, old.DeleteSrcAfter, old.Inplace,
-			current.PreserveMeta, current.TransformMeta, current.DeleteSrcAfter, current.Inplace)
+		old.DeleteSrcAfter != current.DeleteSrcAfter || old.Inplace != current.Inplace ||
+		old.StorageClass != current.StorageClass {
+		logger.Warnf("Checkpoint config mismatch: metadata/inplace/storage-class options, old: %v/%v/%v/%v/%q, current: %v/%v/%v/%v/%q",
+			old.PreserveMeta, old.TransformMeta, old.DeleteSrcAfter, old.Inplace, old.StorageClass,
+			current.PreserveMeta, current.TransformMeta, current.DeleteSrcAfter, current.Inplace, current.StorageClass)
 		return false
 	}
 

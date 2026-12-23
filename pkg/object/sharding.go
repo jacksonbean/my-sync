@@ -197,6 +197,7 @@ func (s *nextObjects) Pop() interface{} {
 
 func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan Object, error) {
 	listCtx, cancel := context.WithCancel(ctx)
+	out := make(chan Object, 1000)
 	heads := &nextObjects{make([]nextKey, 0)}
 	for i := range s.stores {
 		ch, err := ListAll(listCtx, s.stores[i], prefix, marker, followLink, true)
@@ -215,13 +216,18 @@ func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink
 		if !ok {
 			continue
 		}
-		if first != nil {
-			heads.Push(nextKey{first, ch})
+		if first == nil {
+			// A nil object is the listing-error sentinel used by ListAll. Returning
+			// only the healthy shards would silently turn a partial listing into success.
+			out <- nil
+			close(out)
+			cancel()
+			return out, nil
 		}
+		heads.Push(nextKey{first, ch})
 	}
 	heap.Init(heads)
 
-	out := make(chan Object, 1000)
 	go func() {
 		defer cancel()
 		defer close(out)
@@ -239,9 +245,17 @@ func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink
 			case <-listCtx.Done():
 				return
 			}
-			if ok && o != nil {
-				heap.Push(heads, nextKey{o, n.ch})
+			if !ok {
+				continue
 			}
+			if o == nil {
+				select {
+				case out <- nil:
+				case <-listCtx.Done():
+				}
+				return
+			}
+			heap.Push(heads, nextKey{o, n.ch})
 		}
 	}()
 	return out, nil

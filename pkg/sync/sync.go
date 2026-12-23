@@ -3985,6 +3985,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) (retErr error) {
 			}
 			// End db job (Close first to flush all records, then update stats)
 			var dbCloseErr error
+			var dbEndErr error
 			if syncDbService != nil {
 				dbCloseErr = syncDbService.Close()
 				if dbCloseErr != nil {
@@ -4000,7 +4001,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) (retErr error) {
 					// nohup + cron 按退出码判断的流水线完全感知不到。
 					jobStatus = sync_db.JobFailed
 				}
-				_ = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
+				dbEndErr = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
 					ID:             syncDbJobID,
 					Status:         jobStatus,
 					EndTime:        time.Now(),
@@ -4061,13 +4062,16 @@ func Sync(src, dst object.ObjectStorage, config *Config) (retErr error) {
 					"(the destination may hold newer application data); query the gate table for status='src_updated', "+
 					"then re-sync those keys with --files-from <list> --force-update", n)
 			}
-			if dbCloseErr != nil {
+			if dbCloseErr != nil || dbEndErr != nil {
 				if checkpointMgr != nil {
 					if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
 						logger.Warnf("Failed to save checkpoint after DB audit failure: %v", e)
 					}
 				}
-				return fmt.Errorf("DB audit records were not fully written: %w", dbCloseErr)
+				if dbCloseErr != nil {
+					return fmt.Errorf("DB audit records were not fully written: %w", dbCloseErr)
+				}
+				return fmt.Errorf("end db job: %w", dbEndErr)
 			}
 			if checkpointMgr != nil && abortErr == nil {
 				if e := checkpointMgr.DeleteCheckpoint(); e != nil && !errors.Is(e, os.ErrNotExist) {
@@ -4089,7 +4093,7 @@ func Sync(src, dst object.ObjectStorage, config *Config) (retErr error) {
 				if dbCloseErr != nil || (failed != nil && failed.Current() > 0) {
 					workerJobStatus = sync_db.JobFailed
 				}
-				_ = syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
+				dbEndErr := syncDbService.EndJob(syncDbJobID, sync_db.JobInfo{
 					ID:            syncDbJobID,
 					Status:        workerJobStatus,
 					EndTime:       time.Now(),
@@ -4111,6 +4115,9 @@ func Sync(src, dst object.ObjectStorage, config *Config) (retErr error) {
 				})
 				if dbCloseErr != nil {
 					return fmt.Errorf("worker DB audit records were not fully written: %w", dbCloseErr)
+				}
+				if dbEndErr != nil {
+					return fmt.Errorf("worker end db job: %w", dbEndErr)
 				}
 			}
 		}

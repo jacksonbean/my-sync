@@ -324,11 +324,11 @@ flowchart TD
 
 - **第一层（DB 快速门卫）** 回答「**源端变了吗？**」——只读 MySQL，**不发任何额外的目标端请求**。
   绝大多数对象在这里就被挡掉了。
-- **第二层（目标端实时门卫）** 回答「**目标端现在什么样，能覆盖吗？**」——只对第一层放行的
-  少数对象发一次 Head。具体来说，只有通过第一层、目标端 listing 中存在同 key、且不是
-  `--force-update` 的对象才发 `Head`；Head 失败会记为 `failed` 并拒绝覆盖，**不会当成目标端不存在**。
+- **第二层（目标端实时门卫）** 回答「**目标端现在什么样，能覆盖吗？**」——对第一层放行的
+  少数对象发一次 Head。具体来说，只要通过第一层且不是 `--force-update`，就会发 `Head`，
+  **无论目标端 listing 是否已列出同 key**；Head 失败会记为 `failed` 并拒绝覆盖，**不会当成目标端不存在**。
 
-换句话说：**只有源端真变了的对象，才值得花一次 Head 去问目标端的状态**。
+换句话说：**只有第一层放行的对象，才值得花一次 Head 去问目标端的实时状态**。
 
 > 第一层并不是「完全不看目标端」。目标端 listing 已经在内存里和源端双指针对齐好了，
 > 所以「目标端这个 key 还在不在」是**免费**的——`dst_missing` 正是靠这个零 Head 检出来的。
@@ -352,7 +352,7 @@ flowchart TD
 ```
 运行 1（全量）
   源端 a.txt   mtime=10:00  size=100
-  目标端不存在 → 复制
+  目标端 listing 没有 a.txt → 仍实时 Head 确认目标端当前不存在 → 复制
   gate 记账：a.txt  status=success  source_mtime=10:00  source_size=100
 
 —— 迁移完成，应用切到目标端，把 a.txt 改写了 ——
@@ -408,6 +408,10 @@ flowchart TD
 静默降级成「没有门卫」只会让人以为门卫在工作。唯一例外是**没有建库权限但库已存在且账号能访问**——
 这种情况继续运行并打 WARNING，详见 [gate 权限语义与验证](#gate-权限语义与验证)。
 
+> **生产审计必须成功时不要依赖 `auto`**：MySQL 不可达等非权限错误可能让 `auto` 降级为无 gate、
+> 无 job/对象明细但仍继续复制并 exit 0。普通首次/增量任务应显式使用 `--gate=on`，让初始化失败直接非 0。
+> `--check-all` 与 `--gate=on` 互斥，只能带 `--db` 运行，需在调度脚本中核验退出码和 job 完成状态。
+
 **第一层（DB 快速门卫）** `firstGate(obj, record, forceUpdate)`：
 
 | DB 记录状态 | 决策 |
@@ -448,11 +452,11 @@ flowchart TD
 
 **第二层（目标端实时门卫）** `secondGate(obj, dstObj, forceUpdate)`：
 
-`produce()` 在把对象交给 `secondGate` 之前，对通过第一层且目标端 listing 中存在同 key 的对象
-（`--force-update` 除外）调用 `headWithRetry(dst, key)`（最多 3 次），用 Head 返回的实时
-mtime/size 替换 listing 快照里的 `dstObj`。Head 返回不存在时按目标端不存在处理
-（`--existing` 下按约定跳过）；Head 重试后仍失败时该对象记 `failed`、写入 failed gate 记录，
-**不覆盖目标端**，并让本轮退出码非 0。
+`produce()` 在把对象交给 `secondGate` 之前，对通过第一层且非 `--force-update` 的对象调用
+`headWithRetry(dst, key)`（最多 3 次），**即使目标端 listing 没有同 key 也会 Head**，防止 listing
+期间应用新写目标端的数据被覆盖。若 Head 返回对象，则用实时 mtime/size 替换 listing 快照里的 `dstObj`。
+Head 返回不存在时按目标端不存在处理（`--existing` 下按约定跳过）；Head 重试后仍失败时该对象记 `failed`、
+写入 failed gate 记录，**不覆盖目标端**，并让本轮退出码非 0。
 
 | 条件 | 决策 |
 |------|------|
@@ -1506,7 +1510,9 @@ WHERE status = 'src_updated';
 ```bash
 mysql -N -h 127.0.0.1 -P 3310 -u root \
   -e "SELECT \`key\` FROM juicefs_gate.sync_records_v2_<md5(src|dst)[:8]> WHERE status='src_updated'" > resync.txt
-juicefs sync --db "mysql://root@127.0.0.1:3310" --files-from resync.txt --force-update SRC DST
+juicefs sync --gate=on --db "mysql://root@127.0.0.1:3310" \
+  --db-record-status copied,skipped,failed \
+  --files-from resync.txt --force-update SRC DST
 ```
 
 补同步成功后 gate 记录回到 `status='success'`，下一轮不再告警、退出码回到 0。
@@ -1621,8 +1627,8 @@ size 变回去仍持续 / mtime 变新或变旧）。
   换机续跑则必须用目标端存储。续跑时不会跳过上一轮这些未解决 key，而是重新走 gate 判定；
   仍存在会继续告警、非零退出并保留 checkpoint，解决后自动从集合消失。
   配置哈希 / `ValidateConfig` 会检查 `--preserve-meta`、`--transform-meta`、
-  `--delete-src-after`、`--inplace` 以及 `--files-from` 内容摘要；配置或列表内容变了
-  就换 checkpoint 并从头开始。
+  `--delete-src-after`、`--inplace`、`--storage-class` 以及 `--files-from` 内容摘要；配置或列表内容变了
+  就换 checkpoint 并从头开始。旧/损坏 checkpoint 若缺少配置快照，会判定不兼容并安全重置，不会 panic。
 - **`--dry` 与 checkpoint**：`--dry --enable-checkpoint` 会忽略断点，**不读取、不写入、
   不删除**已有 checkpoint（包括 `--checkpoint-force-reset` 也不会删）。
 - **`--checkpoint-interval`（默认 10s）**：每隔该时长把当前进度快照**覆盖保存**一次，
@@ -1640,6 +1646,8 @@ size 变回去仍持续 / mtime 变新或变旧）。
 - **独立模式与审计收尾**：`--scan` / `--scan-single` / `--flatten` 的 listing/校验错误
   也会关闭并结束 job（记 `failed`，`scan-single` 启动时正确写 `running`）；
   AsyncDbService 若在写入重试后丢弃明细记录，`Close()` 返回错误，job 记 `failed` 且退出码非 0。
+- **普通同步/worker 的最终 `EndJob` 错误不再被忽略**：普通同步返回 `end db job` 错误、退出码非 0
+  并保留 checkpoint；worker 返回 `worker end db job` 错误，避免对象复制完成但审计收尾失败仍被当成成功。
 - **`--db` 与 `--worker` / `--manager` 互斥**：多进程会各自生成 job/明细表且无法汇总，
   现在启动时直接报错，而不是写出多个互相矛盾的 job。
 - **失败控制**：`--max-failure` 达到阈值执行收尾并退出；普通失败写 DB/gate 失败记录，
@@ -1751,8 +1759,8 @@ cp juicefs README.md "dist/$NAME/"
 
 - **第二层 gate 改为真实实时 Head**：此前 `secondGate` 收到的 `dstObj` 来自目标端 List 流，
   在大桶上可能是很久以前读到的快照，应用在 listing 之后写入目标端的新内容会被误覆盖。
-  现在 `produce()` 对通过第一层、目标端 listing 中存在同 key 且非 `--force-update` 的对象
-  调用 `headWithRetry(dst, key)`（最多 3 次），用实时 mtime/size 做第二层裁决；Head 重试后
+  现在 `produce()` 对通过第一层且非 `--force-update` 的对象调用 `headWithRetry(dst, key)`（最多 3 次），
+  **无论目标端 listing 是否有同 key**，都用实时状态做第二层裁决；Head 重试后
   仍失败按 `failed` 处理并拒绝覆盖（写 failed gate 记录，退出码非 0）；Head 确认不存在且开了
   `--existing` 时跳过。单测见 `pkg/sync/gate_live_head_test.go`。
 - **移除 `--delete-src` 与 `--perms`**：启用 gate 时这两个参数会经 `sendWithMarks` 被误当成
@@ -1939,6 +1947,20 @@ cp juicefs README.md "dist/$NAME/"
   单测 `TestGateRecordsTruncateSourceMtime`、`TestFirstGateHitsWithTruncatedBaseline`。
 - 相关回归：`pkg/object/list_cancel_test.go`、`pkg/sync/checkpoint_marker_test.go`、
   `pkg/sync/review_fixes_test.go`、`pkg/sync/gate_mtime_precision_test.go`。
+
+### 2026-12-23 复审修复（第三批）
+
+- **普通同步/worker 不再吞掉最终 `EndJob` 错误**：普通同步返回非 0 并保留 checkpoint，worker 也向上返回错误；
+  避免对象复制完成但 MySQL job 收尾失败时仍被当成成功。回归测试 `TestSyncEndJobErrorFailsRun`。
+- **checkpoint 配置校验补齐**：旧/损坏 checkpoint 缺少 `Config` 时安全判定不兼容并重新开始，不再空指针 panic；
+  `--storage-class` 纳入配置校验，非默认值也进入 checkpoint 文件名哈希（默认配置旧文件名保持兼容）。
+  回归测试 `TestCheckpointManagerValidateConfigMissingConfig` 及 storage-class 用例。
+- **sharded listing 不再把后端错误当部分成功**：初始化阶段和合并阶段收到 nil 错误哨兵都会传播错误并取消其他分片，
+  避免只返回部分对象。回归测试 `TestShardedListAllPropagatesInitialSourceError`、
+  `TestShardedListAllPropagatesLaterSourceError`。
+- **本轮自动化验证**：`go test ./pkg/sync/... ./pkg/object/... ./cmd/... -count=1`、
+  `go test -race ./pkg/sync/... ./pkg/object/... -count=1`、`go vet ./pkg/sync/... ./pkg/object/... ./cmd/...`
+  均通过；macOS arm64 与 Windows amd64 的 `-tags nogspt` 构建通过。未重跑真实 MySQL/MinIO，也未做 Windows 真机验收。
 
 ### 历史修复摘记（2026-06 审查）
 

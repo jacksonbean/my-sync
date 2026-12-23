@@ -292,3 +292,69 @@ func TestShardedListAllCancelStopsSources(t *testing.T) {
 	waitMockDone(t, m2)
 	waitNoMoreGoroutines(t, "forwardListAll", baseline)
 }
+
+// failedListAllMock 模拟已经返回 channel、随后异步报告 listing 失败的后端。
+type failedListAllMock struct {
+	ObjectStorage
+}
+
+func (m *failedListAllMock) String() string { return "failed-list://" }
+func (m *failedListAllMock) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan Object, error) {
+	ch := make(chan Object, 1)
+	ch <- nil
+	close(ch)
+	return ch, nil
+}
+
+func TestShardedListAllPropagatesInitialSourceError(t *testing.T) {
+	healthy := newRawListAllMock("b", 1)
+	s := &sharded{stores: []ObjectStorage{healthy, &failedListAllMock{}}}
+	ch, err := s.ListAll(context.Background(), "", "", true)
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	var sawError bool
+	for o := range ch {
+		if o == nil {
+			sawError = true
+		}
+	}
+	if !sawError {
+		t.Fatal("sharded listing must propagate a shard failure instead of returning partial success")
+	}
+	waitMockDone(t, healthy)
+}
+
+func TestShardedListAllPropagatesLaterSourceError(t *testing.T) {
+	failing := make(chan Object, 2)
+	failing <- cancelTestObj("a1", false)
+	failing <- nil
+	close(failing)
+	store := &rawChannelListStore{ch: failing}
+	healthy := newRawListAllMock("b", 1)
+	s := &sharded{stores: []ObjectStorage{store, healthy}}
+	ch, err := s.ListAll(context.Background(), "", "", true)
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	var sawError bool
+	for o := range ch {
+		if o == nil {
+			sawError = true
+		}
+	}
+	if !sawError {
+		t.Fatal("sharded listing must propagate a later shard failure")
+	}
+	waitMockDone(t, healthy)
+}
+
+type rawChannelListStore struct {
+	ObjectStorage
+	ch <-chan Object
+}
+
+func (s *rawChannelListStore) String() string { return "raw-channel://" }
+func (s *rawChannelListStore) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan Object, error) {
+	return s.ch, nil
+}

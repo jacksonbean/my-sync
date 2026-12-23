@@ -1,11 +1,14 @@
 package sync
 
 import (
+	"errors"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/juicedata/juicefs/pkg/object"
 	sync_db "github.com/juicedata/juicefs/pkg/sync/db"
 )
 
@@ -42,5 +45,27 @@ func TestScanSingleErrorFinalizesJobFailed(t *testing.T) {
 	defer db.mu.Unlock()
 	if db.endCalls != 1 || db.endStatus != sync_db.JobFailed {
 		t.Fatalf("EndJob calls/status = %d/%q, want 1/%q", db.endCalls, db.endStatus, sync_db.JobFailed)
+	}
+}
+
+type failingEndJobDB struct {
+	mockDbServiceForSync
+}
+
+func (m *failingEndJobDB) EndJob(jobID string, job sync_db.JobInfo) error {
+	return errors.New("simulated EndJob failure")
+}
+
+// TestSyncEndJobErrorFailsRun 验证普通同步不能把最终 job 状态更新失败当成成功。
+// 否则审计系统会留下 running 或陈旧状态，而调用方却收到 exit 0。
+func TestSyncEndJobErrorFailsRun(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "end-job-error-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "end-job-error-dst", "", "", "")
+	syncDbService = sync_db.NewAsyncDbService(&failingEndJobDB{})
+	syncDbJobID = "sync-end-job-error"
+
+	err := Sync(src, dst, reviewConfig(""))
+	if err == nil || !strings.Contains(err.Error(), "end db job") {
+		t.Fatalf("Sync must report EndJob failure, got %v", err)
 	}
 }

@@ -224,6 +224,7 @@ func TestCheckpointManagerValidateConfig(t *testing.T) {
 		TransformMeta:  true,
 		DeleteSrcAfter: true,
 		Inplace:        true,
+		StorageClass:   "STANDARD_IA",
 		Dirs:           true,
 		MaxSize:        100,
 		MinSize:        10,
@@ -314,6 +315,13 @@ func TestCheckpointManagerValidateConfig(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "storage_class",
+			mutate: func(c *Config) {
+				c.StorageClass = "STANDARD"
+			},
+			want: false,
+		},
+		{
 			name: "size_age_filters",
 			mutate: func(c *Config) {
 				c.MaxAge = time.Hour
@@ -332,6 +340,13 @@ func TestCheckpointManagerValidateConfig(t *testing.T) {
 		if got := manager.ValidateConfig(&current); got != tc.want {
 			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestCheckpointManagerValidateConfigMissingConfig(t *testing.T) {
+	manager := &CheckpointManager{checkpoint: &Checkpoint{}}
+	if manager.ValidateConfig(&Config{}) {
+		t.Fatal("checkpoint without a config must be rejected, not resumed or panic")
 	}
 }
 

@@ -2,7 +2,8 @@
 
 ## —— 文件目录到 S3 的持续同步、内容变更识别与逐次可追溯审计
 
-> **适用版本**：sync-only fork，基于 `44d9756`（功能与实测基线 `0358fd7`，2026-12-15）
+> **适用版本**：sync-only fork；本文已对照当前工作区代码（HEAD `93019c9` 及 2026-12-23 上线复审修复）更新
+> **历史实测基线**：`0358fd7`（2026-12-15）；其中 MinIO API 次数只代表该历史版本，当前行为以本文修正说明为准
 > **2026-12-17 更新**：`--check-all` 与 `--update` 改为启动直接报错；file 源 `--end` 改为包含边界；
 > checkpoint 续跑计数按本轮重新统计。
 > **2026-12-23 更新**：checkpoint 续跑会重新走两层 gate 与选择策略（不再直接覆盖目标端新数据）；
@@ -10,6 +11,9 @@
 > delimiter fallback 不再丢 `--start`；`--limit` 与 extra 删除统一原子 claim；
 > `--delete-src-after` 失败按 failed 落库；scan 模式拒绝 `--files-from`/`--limit`/`--max-failure`/
 > `--checkpoint-*`，CSV 写失败返回非 0；`--list-threads` 必须 ≥ 1。
+> **2026-12-23 上线复审补充**：目标端 listing 中不存在的 key 也会先实时 Head，再决定复制/跳过；
+> 普通同步的最终 `EndJob` 失败会返回非 0 并保留 checkpoint；损坏 checkpoint 缺少配置时安全重置，
+> `--storage-class` 变化会使旧 checkpoint 失效；分片 listing 任一后端失败不再被当成部分成功。
 > **目标读者**：负责数据迁移、日常同步与审计的交付/运维/应用团队
 > **关联文档**：[README](README.md)（完整参数与数据表详解）、[迁移方案与实测记录](juicefs-s3-migration-plan.md)（2026-12-15 全量测试实录）
 
@@ -57,7 +61,7 @@
 **推荐配置组合**：
 
 ```text
---db <MySQL DSN> --db-record-status copied,skipped,failed --check-new [--enable-checkpoint] --no-https
+--gate=on --db <MySQL DSN> --db-record-status copied,skipped,failed --check-new [--enable-checkpoint] --no-https
 ```
 
 > **不要加 `--update`**：开启 `--db`（gate 生效）后，同 key 的复制/跳过完全由两层 gate 决定，
@@ -203,9 +207,9 @@ flowchart TD
 >    （不发第二层 Head、不复制、退出码非 0；见 3.3 / 6.1）。
 > 2. 中支“mtime 变了”包含 **变新和变旧**（例如恢复旧备份）；变旧也会进入第二层 Head，
 >    不再当“未变”直接跳过。记录缺失、上次 failed/skipped 同样进入第二层。
-> 3. 第二层只在“第一层放行 + 目标端 listing 有同 key + 非 `--force-update`”时发 Head；
->    目标端 listing 里没有的新对象直接复制；Head 重试后仍失败记 `failed`、**不覆盖目标端**；
->    `--existing` 遇到目标端不存在会跳过。
+> 3. 第二层会对“第一层放行 + 非 `--force-update`”的对象实时 Head：**无论目标端 listing
+>    有没有同 key**。listing 没有时也不能直接复制，因为应用可能在 listing 期间刚写入该 key；
+>    Head 确认不存在才复制，`--existing` 则跳过。Head 重试后仍失败记 `failed`、**不覆盖目标端**。
 > 4. **`--check-all` 不经过这张图**：它会自动关闭本轮两层 gate，走全量内容校验（见 3.3）。
 
 **gate 状态和含义**：
@@ -216,23 +220,32 @@ flowchart TD
 | `src_updated` | 源端 mtime 未变但 size 变了；不复制，持续告警直到成功同步（即使 size 回到旧 baseline） |
 | `skipped` | 第二层保护性跳过；`diff=1` 表示源目大小已分叉（目标端被改写） |
 | `failed` | 上次失败/Head 失败；下一轮会自动重新进入第二层重试 |
-| 无记录 | 第一次见到该 key；进入第二层（目标端 listing 无同 key 则直接复制，无额外 Head） |
+| 无记录 | 第一次见到该 key；进入第二层并实时 Head（目标端 listing 无同 key 也会 Head），确认不存在才复制 |
 
-**省了多少目标端 API（2026-12-15，30 个对象；后两行为 MinIO trace 实测）**：
+**历史 API 实测（2026-12-15，代码 `0358fd7`，30 个对象）**：
 
-| 运行 | `ListObjectsV2` | `HeadObject` | `PutObject` | `GetObject`（`--check-new`） |
+| 历史运行 | `ListObjectsV2` | `HeadObject` | `PutObject` | `GetObject`（`--check-new`） |
 |---|---:|---:|---:|---:|
-| 首次全量（按 copied/checked 计数推导，未单独 trace） | — | 0（目标端 listing 无同 key） | 30 | 30 |
+| 首次全量（按 copied/checked 计数推导，未单独 trace） | — | 0 | 30 | 30 |
 | 无变更增量 | 1 | **0** | 0 | 0 |
-| 5 项变异（3 个需复制，其中 2 个已存在） | 1 | **2**（仅 2 个变化的已存在对象） | 3 | 3 |
+| 5 项变异（3 个需复制，其中 2 个已存在） | 1 | **2** | 3 | 3 |
+
+**当前代码必须按下面的口径估算，不能照抄上表 Head 数**：第一层放行的对象即使不在目标端
+listing，也会实时 Head。因此同一测试集在当前版本下，首次全量预计有 30 次 Head（每个源对象一次，
+404 后复制），5 项变异预计有 3 次 Head（原 2 次 + 1 个新 key）；无变更增量仍为 0 次。
+上述当前数字是按代码路径推导的验收预期，尚未重跑 MinIO trace。
 
 **gate 开关**（`--gate`）：
 
 | 值 | 行为 |
 |---|---|
-| `auto`（默认，推荐） | 有 `--db` 且非 scan/flatten 时自动启用；非权限类初始化失败告警降级无 gate；`--check-all` 时自动关闭本轮 gate |
-| `on` | 门卫是硬要求：没给 `--db`、与 scan/flatten/`--check-all` 同用、初始化失败都直接报错 |
+| `auto`（默认） | 有 `--db` 且非 scan/flatten 时自动启用；非权限类初始化失败告警降级无 gate；`--check-all` 时自动关闭本轮 gate |
+| `on`（生产推荐） | 门卫是硬要求：没给 `--db`、与 scan/flatten/`--check-all` 同用、初始化失败都直接报错 |
 | `off` | 不用 gate（不建 gate 表），只保留 `--db` 明细；回到普通分支（`--update` 重新生效） |
+
+> **生产审计要求**：`auto` 在 MySQL 不可达等非权限错误下允许继续复制，本轮可能既无 gate、
+> 也无 job/对象明细，最终仍可能 exit 0。要求“审计不可用就不运行”的任务必须显式使用 `--gate=on`；
+> 定期 `--check-all` 与它互斥，应单独按 4.4 执行。
 
 > gate 表名 = `sync_records_v2_<md5(src|dst)[:8]>`，只由源/目标 URL 决定，程序自动建库建表。
 > 权限不足（MySQL 1044/1142）一律致命；无建库权限但库已存在且可访问会 WARNING 后继续。
@@ -292,7 +305,7 @@ SELECT source_key, error_msg FROM juicefs_sync.objects_<job_id> WHERE status = '
 
 | 源端情况 | gate 开启时（默认，`--db`） | 无 gate（无 `--db` / `--gate=off`） |
 |---|---|---|
-| 源端新增对象 | 目标 listing 无同 key → 直接复制（无第二层 Head），成功后写 gate `success` | 默认/`--update` 都复制 |
+| 源端新增对象 | 目标 listing 无同 key → 仍实时 Head；确认不存在才复制（`--existing` 则跳过），成功后写 gate `success` | 默认/`--update` 都复制 |
 | 源 mtime 变新（如正常编辑） | 第一层放行 → 第二层实时 Head：`dst.mtime < src.mtime` 复制；否则保护性跳过 | 默认按 size；`--update` 按 mtime（源更新才复制） |
 | 源 mtime 变旧（恢复旧备份等） | **进入第二层 Head**；`dst.mtime >= src.mtime` 时跳过，gate 记 `skipped` | `--update` 下通常跳过；默认看 size |
 | mtime 没变、size 变了（保留 mtime 的覆盖） | **`GateSrcUpdated`**：不复制、告警、退出码非 0、gate `src_updated`；size 回旧 baseline 仍持续告警 | 默认可能按 size 复制（覆盖目标端风险）；`--update` 可能跳过 |
@@ -325,9 +338,11 @@ SELECT source_key, error_msg FROM juicefs_sync.objects_<job_id> WHERE status = '
   Scanner 读取错误（如超长行）直接失败；checkpoint 续跑精确 key 不展开前缀。
 - **checkpoint**：`--enable-checkpoint` 断点续传；`--checkpoint-file DIR` 可存本地；
   未解决 `src_updated`/`dst_missing` 记入 `unresolved_keys` 跨续跑重判；
-  `--dry` 不读取/写入/删除 checkpoint；配置或 `--files-from` 内容变化会换 checkpoint。
+  `--dry` 不读取/写入/删除 checkpoint；配置或 `--files-from` 内容变化会换 checkpoint；
+  `--storage-class` 也纳入配置哈希和兼容性校验，旧/损坏 checkpoint 缺少配置时安全重置，不会空指针崩溃。
 - **信号/收尾**：SIGINT/SIGTERM 只要持有 checkpoint/DB/gate/CSV 任一种状态都会 flush 并 EndJob(failed)，
   退出码 128+signal；无 checkpoint 的 `--db` 运行也会正确结束 job（实测 SIGTERM→143、job failed、end_time 有值）。
+  普通同步/worker 的最终 `EndJob` 失败会返回非 0；普通同步还会保留 checkpoint，避免审计收尾失败被当成成功。
 - **失败处理**：异步明细写入丢弃会让 job failed；`lost` 对象（已扫描未处理）会落库；FATAL 退出 job 记 failed/end_time；
   `--db`/`--worker`/`--manager` 互斥；`--check-all`/`--gate=on` 互斥。
 
@@ -356,19 +371,20 @@ Windows 路径用 `C:/data/mydir/` 或 `C:\data\mydir\` 均可（S3 DST 同样�
 
 ```bash
 ./juicefs sync \
-  -p 50 --check-new --enable-checkpoint \
+  --gate=on -p 50 --check-new --enable-checkpoint \
   --db "mysql://syncuser:syncpass@dbhost:3306/sync_jobs" \
   --db-record-status copied,skipped,failed \
   --no-https \
   /data/mydir/ s3://mybucket/prefix/
 ```
 
-注意事项（均已实测验证）：
+注意事项（当前行为已对照代码复审；历史实测范围见第 9 节）：
 
 - **flags 必须全部放在 SRC/DST 两个位置参数之前**；SRC 与 DST 尾斜杠必须一致；
   自建端点（MinIO/Ceph 等）必须 `--no-https`，否则会报 `http: server gave HTTP response to HTTPS client`；
 - **不要加 `--update`**；
-- 首次全量所有对象都是新对象；`--check-new` 会对每个上传对象回读校验；
+- 首次全量所有对象通常都没有 gate 基线；当前版本会先对每个源对象 Head 目标端（即使目标 listing
+  没有该 key），确认不存在后复制；`--check-new` 再对每个上传对象回读校验；
 - 失败/中断后原命令重跑即可（checkpoint 续传）；想推倒重来用 `--checkpoint-force-reset`；
 - 不存在的源目录/空目录：按实际 listing 结果，同步仍可完成；注意尾斜杠决定 key 空间。
 
@@ -376,7 +392,7 @@ Windows 路径用 `C:/data/mydir/` 或 `C:\data\mydir\` 均可（S3 DST 同样�
 
 ```bash
 ./juicefs sync \
-  -p 20 --check-new \
+  --gate=on -p 20 --check-new \
   --db "mysql://syncuser:syncpass@dbhost:3306/sync_jobs" \
   --db-record-status copied,skipped,failed \
   --no-https \
@@ -415,11 +431,14 @@ Windows 路径用 `C:/data/mydir/` 或 `C:\data\mydir\` 均可（S3 DST 同样�
 mysql -h dbhost -u syncuser -p -N -e \
   "SELECT \`key\` FROM juicefs_gate.sync_records_v2_<hash> WHERE status='src_updated'" > resync.txt
 
-# 2. 只补这些 key（--force-update 绕过 gate 直接复制，成功后 record success）
-./juicefs sync --files-from resync.txt --force-update --no-https \
+# 2. 只补这些 key（必须带同一 --db；成功复制后 RecordSuccess 才会清 gate 告警）
+./juicefs sync --gate=on --files-from resync.txt --force-update --no-https \
+  --db "mysql://syncuser:syncpass@dbhost:3306/sync_jobs" \
+  --db-record-status copied,skipped,failed \
   /data/mydir/ s3://mybucket/prefix/
 ```
 
+- **`--db` 不能省**：不带 DB 的强制补复制只会改目标端，不会写 gate `success`，下一轮仍会告警。
 - 启用 checkpoint 时，未解决 key 会跨续跑继续告警（`unresolved_keys`）；**即使源 size 回到旧 baseline 也不会自动清除**。
 - `dst_missing`（目标端被外部删除）同理：不自动补；确认后用清单 + `--force-update` 补回。
 - 若源端内容确实已恢复且不需要覆盖，也要通过成功同步/强制补或运维确认来清除 `src_updated`；
@@ -431,8 +450,9 @@ mysql -h dbhost -u syncuser -p -N -e \
 - 中断/失败：原命令重跑，自动 load/续跑；看到 `Checkpoint has N unresolved object(s) to re-check` 表示上次的
   `src_updated`/`dst_missing` 也被记着并重判。
 - 试运行：`--dry`（**不能与 `--db` 同用**）；`--dry --enable-checkpoint` 会忽略旧断点、**不读取/写入/删除**已有 checkpoint。
-- 改过配置/文件清单 flag（如 `--check-all`、`--check-new`、`--files-from` 内容等）会换 checkpoint 文件名，旧文件可能残留目标桶
-  并计为 `extra`；定期检查桶根 `.juicefs-sync-checkpoint.*.json`。
+- 改过配置/文件清单 flag（如 `--check-all`、`--check-new`、`--storage-class`、`--files-from` 内容等）会换 checkpoint 文件名，
+  旧文件可能残留目标桶并计为 `extra`；`--storage-class` 变化也会使旧 checkpoint 配置校验失败。
+  旧/损坏 checkpoint 若没有配置快照，会安全地从头开始，不会 panic；定期检查桶根 `.juicefs-sync-checkpoint.*.json`。
 
 ### 4.7 对账/盘点
 
@@ -484,7 +504,7 @@ mysql -h dbhost -u syncuser -p -N -e \
 | 首次全量 | 源文件数 = `copied` = 目标对象数；job completed；gate success |
 | 再跑一次（无变更） | `copied: 0, skipped: N`；目标端 Head 为 0（可用 `mc admin trace` 验证）；退出码 0 |
 | 修改一个已有文件（mtime 更新） | 被重传；仅该文件发生第二层 Head；`copied: 1` |
-| 新增一个文件 | 新 key 上传；无需第二层 Head |
+| 新增一个文件 | 新 key 先实时 Head（确认目标端不存在），再上传；成功后有 1 次 Head |
 | 删除一个源文件 | 默认 `extra: 1`，目标端不删；只有 `--delete-dst` 才删 |
 | 保留 mtime 但改 size | `src-updated: 1`、退出码非 0、目标端未覆盖；gate `src_updated` |
 | 同大小 + 保留 mtime 改内容 | 普通增量 GateSkip；`--check-all`（与 `--update` 互斥）能发现并重传 |
@@ -499,7 +519,8 @@ mysql -h dbhost -u syncuser -p -N -e \
 - 首次全量：`Found: 30, copied: 30, checked: 30, failed: 0`，exit 0；gate 30 行 success；checkpoint 自动清理。
 - 无变更增量 trace：`ListObjectsV2: 1`，**`HeadObject`/`PutObject`/`GetObject` 全 0**；`skipped: 30`。
 - 5 项变异：`copied: 3, skipped: 27, extra: 1`；trace `HeadObject: 2, PutObject: 3, GetObject: 3`（仅 changed-existing 2 次 Head）。
-- `src_updated`：size 改 5000 保持 mtime → exit 1 不复制；改回 4096 保持 mtime → **仍 exit 1、仍不复制**；`--files-from --force-update` 后恢复 success。
+- `src_updated`：size 改 5000 保持 mtime → exit 1 不复制；改回 4096 保持 mtime → **仍 exit 1、仍不复制**；
+  带同一个 `--db` 成功补同步后恢复 success（不带 DB 只复制目标端，无法清 gate 告警）。
 - 源 mtime 变旧：仅 1 次 Head（该对象），第二层跳过，gate 变 `skipped`。
 - `--check-all --db`：抓出 2 个同大小同 mtime 差异并重传；gate 表未写；`--gate=on --check-all` FATAL；修复前 `--check-all --update` 实测 0 个 checked（2 个差异全漏；现在该组合启动直接报错）。
 - checkpoint unresolved：跨续跑持续重判；`--dry` 前后 checkpoint sha256 一致；`--files-from` 精确 key 续跑只同步 a，不展开 ab/abc。
@@ -587,13 +608,13 @@ mysql -h dbhost -u syncuser -p -N -e \
 
 ```bash
 # 首次全量
-./juicefs sync -p 50 --check-new --enable-checkpoint \
+./juicefs sync --gate=on -p 50 --check-new --enable-checkpoint \
   --db mysql://syncuser:syncpass@dbhost:3306/sync_jobs \
   --db-record-status copied,skipped,failed --no-https \
   /data/mydir/ s3://mybucket/prefix/
 
 # 日常增量（gate 生效，不写 --update）
-./juicefs sync -p 20 --check-new \
+./juicefs sync --gate=on -p 20 --check-new \
   --db mysql://syncuser:syncpass@dbhost:3306/sync_jobs \
   --db-record-status copied,skipped,failed --no-https \
   /data/mydir/ s3://mybucket/prefix/
@@ -606,7 +627,9 @@ mysql -h dbhost -u syncuser -p -N -e \
 # 只补 src_updated 清单
 mysql -h dbhost -u syncuser -p -N -e \
   "SELECT \`key\` FROM juicefs_gate.sync_records_v2_<hash> WHERE status='src_updated'" > resync.txt
-./juicefs sync --files-from resync.txt --force-update --no-https \
+./juicefs sync --gate=on --files-from resync.txt --force-update --no-https \
+  --db "mysql://syncuser:syncpass@dbhost:3306/sync_jobs" \
+  --db-record-status copied,skipped,failed \
   /data/mydir/ s3://mybucket/prefix/
 
 # 对账 / 盘点
@@ -624,7 +647,8 @@ mysql -h dbhost -u syncuser -p -N -e \
 
 **Q1：第二次跑增量，未变对象真的不会 `Head` 吗？**
 A：默认 `--db` 开启 gate 时，`status=success` 且 mtime（按秒）+ size 都没变 → 第一层 `GateSkip`，零目标端 Head。
-实测 30 个未变对象：`ListObjectsV2` 1 次，`HeadObject` 0 次。注意：源/目标两端的 **listing 仍然全量**；
+`0358fd7` 历史实测 30 个未变对象：`ListObjectsV2` 1 次，`HeadObject` 0 次；当前代码在该快速路径上仍为 0 Head。
+注意：源/目标两端的 **listing 仍然全量**；
 `--check-all` 会关闭 gate 做全量校验，不属于这个场景。
 
 **Q2：源文件内容变了会怎么处理？**
@@ -641,8 +665,8 @@ A：`--db` 下查 `sync_jobs.sync_jobs` 找 job，再查 `juicefs_sync.objects_<
 
 **Q5：发现 `src_updated`，而且源 size 又变回旧值了，为什么还告警？**
 A：`src_updated` 是“未解决”标记，表示自上次成功同步以来源端被改过；size 回到旧 baseline 不能证明内容等同于
-上次成功的副本。必须真正成功同步（如确认后 `--files-from 清单 --force-update`）才会写回 `success` 清告警；
-普通重跑不会自动消失。
+上次成功的副本。必须**带同一个 `--db` 真正成功同步**（如确认后 `--gate=on --db <原连接> --files-from 清单
+--force-update`）才会写回 gate `success` 并清告警；只复制目标端但不带 DB 不会闭环，普通重跑也不会自动消失。
 
 **Q6：目标端被应用改写了/被删了会怎样？**
 A：第二层实时 Head 发现 `dst.mtime >= src.mtime` → 保护性跳过（source size 不等时 gate `diff=1` 告警）；
@@ -667,14 +691,18 @@ A：可以，本 fork 有 Windows 路径适配与专门的构建标签（`-tags 
 
 ## 9. 交付验证摘要
 
-- **验证时间**：2026-12-15
-- **验证代码**：`0358fd7`（已包含主修复 `e9bf937`；仓库 HEAD `44d9756` 为文档更新）
+- **历史验证时间**：2026-12-15
+- **历史验证代码**：`0358fd7`（已包含主修复 `e9bf937`）；本轮代码复审基线为 HEAD `93019c9` 加上线复审修复
 - **环境**：macOS arm64 + 隔离 MySQL 26.10（端口 13310）+ MinIO（端口 19010）；源 30 文件 120 KiB；
   生产部署仍按 [迁移方案 7.5](juicefs-s3-migration-plan.md) 验证 Windows 真机。
-- **关键实测**：全量 30/30；无变更增量 0 次 Head；5 项变异仅 2 次 Head；`src_updated` 持续告警/回退不清除；
+- **历史关键实测**：全量 30/30；无变更增量 0 次 Head；5 项变异仅 2 次 Head；`src_updated` 持续告警/回退不清除；
   mtime 变旧进入第二层；`--check-all` 抓 2 个隐藏差异且不改 gate；checkpoint unresolved 跨续跑有效；
   `--dry` 不改 checkpoint；信号 exit 143 且 job failed；flatten `--check-change` 生效；scan 目录误报已修复。
-- **自动化回归**：`go test ./pkg/sync/... ./cmd/... -count=1`、`go test -race ./pkg/sync/...`、`go vet` 全部通过。
+- **历史自动化回归**：`go test ./pkg/sync/... ./cmd/... -count=1`、`go test -race ./pkg/sync/...`、`go vet` 全部通过。
+- **本轮自动化验证（2026-12-23，当前工作区）**：`go test ./pkg/sync/... ./pkg/object/... ./cmd/... -count=1`、
+  `go test -race ./pkg/sync/... ./pkg/object/... -count=1`、`go vet ./pkg/sync/... ./pkg/object/... ./cmd/...`
+  全部通过；macOS arm64 与 Windows amd64 的 `-tags nogspt` 构建通过。
+  本轮未重跑真实 MySQL/MinIO，也未做 Windows 真机验收；当前 Head 次数仍需在生产同构环境确认。
 - 完整命令、日志、trace 与 SQL 核对见 **[迁移方案附录 A](juicefs-s3-migration-plan.md)**。
 
 ---
