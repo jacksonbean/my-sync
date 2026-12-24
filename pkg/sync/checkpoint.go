@@ -1016,6 +1016,29 @@ func installSignalHandler(checkpointMgr *CheckpointManager) func() {
 	}
 }
 
+func signalJobInfo() sync_db.JobInfo {
+	job := sync_db.JobInfo{ID: syncDbJobID, Status: sync_db.JobFailed, EndTime: time.Now()}
+	if handled != nil {
+		job.TotalObjects = handled.GetTotal()
+	}
+	if copied != nil {
+		job.CopiedObjects = copied.Current()
+	}
+	if copiedBytes != nil {
+		job.TotalBytes = copiedBytes.Current()
+	}
+	if skipped != nil {
+		job.SkippedObjects = skipped.Current()
+	}
+	if failed != nil {
+		job.FailedObjects = failed.Current()
+	}
+	if deleted != nil {
+		job.DeletedObjects = deleted.Current()
+	}
+	return job
+}
+
 func handleSignal(sig os.Signal, checkpointMgr *CheckpointManager) {
 	logger.Infof("Received signal %s, finalizing...", sig)
 	if checkpointMgr != nil {
@@ -1036,20 +1059,7 @@ func handleSignal(sig os.Signal, checkpointMgr *CheckpointManager) {
 		// Close 只停异步队列，底层连接仍可用，EndJob 正常生效。
 		// 计数器在 Sync 初始化过程中才创建，这里做 nil 保护，
 		// 防止信号在初始化早期到达时 panic。
-		job := sync_db.JobInfo{ID: syncDbJobID, Status: sync_db.JobFailed, EndTime: time.Now()}
-		if handled != nil {
-			job.TotalObjects = handled.GetTotal()
-		}
-		if copied != nil {
-			job.CopiedObjects = copied.Current()
-		}
-		if copiedBytes != nil {
-			job.TotalBytes = copiedBytes.Current()
-		}
-		if skipped != nil {
-			job.SkippedObjects = skipped.Current()
-		}
-		_ = syncDbService.EndJob(syncDbJobID, job)
+		_ = syncDbService.EndJob(syncDbJobID, signalJobInfo())
 	}
 	if gateBuf != nil {
 		_ = gateBuf.Close()

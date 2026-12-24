@@ -14,6 +14,8 @@
 > **2026-12-23 上线复审补充**：目标端 listing 中不存在的 key 也会先实时 Head，再决定复制/跳过；
 > 普通同步的最终 `EndJob` 失败会返回非 0 并保留 checkpoint；损坏 checkpoint 缺少配置时安全重置，
 > `--storage-class` 变化会使旧 checkpoint 失效；分片 listing 任一后端失败不再被当成部分成功。
+> **2026-12-24 计数修复**：`--check-all` 的 `checked/checkedBytes` 改为按唯一对象累计（复制后复验不重复计数）；
+> 信号中断写 `EndJob(failed)` 时不再漏写 `failed_objects/deleted_objects`。
 > **目标读者**：负责数据迁移、日常同步与审计的交付/运维/应用团队
 > **关联文档**：[README](README.md)（完整参数与数据表详解）、[迁移方案与实测记录](juicefs-s3-migration-plan.md)（2026-12-15 全量测试实录）
 
@@ -495,6 +497,19 @@ mysql -h dbhost -u syncuser -p -N -e \
 | | `missing` / `differs` / `matches` / `extra` | `--scan` 结果 |
 | `sync_records_v2_*` | `success` / `failed` / `skipped` / `src_updated` | gate 跨运行状态；`diff=1` 表示 skip 时源目大小分叉 |
 
+**计数口径不要混用**：
+
+- `Found`／`total_objects` = 本轮纳入处理范围的源对象 + 已看到的 `extra`，不是纯源端对象数；
+  会受过滤、`--limit` 和 checkpoint 续跑范围影响，续跑只统计本轮实际处理量。
+- `skipped` 包含 `src_updated`／`dst_missing` 的跳过项；`failed_objects` 只统计失败对象，不含 lost、`src_updated`、`dst_missing`。
+  所以验收要看 job `status` 和日志中的分类计数，不能把各列简单相加。
+- `checked` 现在按唯一对象累计；`--check-all` 复制后仍复验，但不重复增加 `checked/checkedBytes`。
+- 信号 job 会写入 failed/deleted 计数，但只是 worker 停止前的时点快照且不含 lost 明细；中断后的最终验收应重跑并看新 job。
+- 默认明细白名单不含 skipped/deleted，且 extra 不进普通明细；要按明细表对账，显式配置
+  `--db-record-status copied,skipped,failed,deleted`，并单独核对 extra。
+- `--scan` 复用 job 字段：`copied_objects=matches`、`skipped_objects=differs`、`deleted_objects=missing`，
+  `total_objects` 不含 extra；扫描验收优先按明细 `status` 统计。
+
 ### 5.2 验收建议
 
 交付验收可按以下最小闭环检查：
@@ -703,6 +718,9 @@ A：可以，本 fork 有 Windows 路径适配与专门的构建标签（`-tags 
   `go test -race ./pkg/sync/... ./pkg/object/... -count=1`、`go vet ./pkg/sync/... ./pkg/object/... ./cmd/...`
   全部通过；macOS arm64 与 Windows amd64 的 `-tags nogspt` 构建通过。
   本轮未重跑真实 MySQL/MinIO，也未做 Windows 真机验收；当前 Head 次数仍需在生产同构环境确认。
+- **2026-12-24 计数修复验证**：同一套完整单测、race、`go vet ./pkg/sync/... ./pkg/object/... ./cmd/...`
+  以及 macOS/Windows `nogspt` 构建全部通过；新增 `TestCheckAllCountsCheckedObjectOnce`、
+  `TestSignalJobInfoIncludesAllCounters` 均通过。
 - 完整命令、日志、trace 与 SQL 核对见 **[迁移方案附录 A](juicefs-s3-migration-plan.md)**。
 
 ---

@@ -810,13 +810,17 @@ func doCheckSum(src, dst object.ObjectStorage, key string, srcChksumPtr *uint32,
 	return err
 }
 
-func checkSum(src, dst object.ObjectStorage, key string, srcChksum *uint32, obj object.Object, config *Config) (bool, error) {
+// countChecked reports a successful verification once per object for counters;
+// a post-copy verification can still run without inflating checked/checkedBytes.
+func checkSum(src, dst object.ObjectStorage, key string, srcChksum *uint32, obj object.Object, config *Config, countChecked bool) (bool, error) {
 	start := time.Now()
 	var equal bool
 	err := try(3, func() error { return doCheckSum(src, dst, key, srcChksum, obj, config, &equal) })
 	if err == nil {
-		checked.Increment()
-		checkedBytes.IncrInt64(obj.Size())
+		if countChecked {
+			checked.Increment()
+			checkedBytes.IncrInt64(obj.Size())
+		}
 		if equal {
 			logger.Debugf("Checked %s OK (and equal) in %s,", key, time.Since(start))
 		} else {
@@ -1534,7 +1538,7 @@ func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Con
 			// counters are initialized only for CheckAll/CheckNew/CheckChange,
 			// so calling checkSum without one of those would nil-deref.
 			if config.CheckAll || config.CheckNew || config.CheckChange {
-				if equal, err := checkSum(src, dst, key, nil, obj, config); err != nil {
+				if equal, err := checkSum(src, dst, key, nil, obj, config, true); err != nil {
 					failed.Increment()
 					taskErr = err
 					if syncDbService != nil {
@@ -1580,7 +1584,9 @@ func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Con
 
 			if err == nil && (config.CheckAll || config.CheckNew) {
 				var equal bool
-				if equal, err = checkSum(src, dst, key, &srcChksum, obj, config); err == nil && !equal {
+				// --check-all already counted this object during its pre-copy check.
+				// --check-new did not, so only --check-new counts the post-copy check.
+				if equal, err = checkSum(src, dst, key, &srcChksum, obj, config, !config.CheckAll); err == nil && !equal {
 					err = fmt.Errorf("checksums of copied object %s don't match", key)
 				}
 			}

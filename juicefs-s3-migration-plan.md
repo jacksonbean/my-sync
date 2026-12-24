@@ -860,7 +860,8 @@ Found: 31, skipped: 28 (109.80 KiB), copied: 2 (8.00 KiB), extra: 1 (4.00 KiB), 
 - job completed（total 31, copied 2, skipped 28）；明细 2 copied/28 skipped；
 - 两个探针的目标 sha256 与源一致；**gate 表前后逐行快照哈希一致**（没有写 gate），
   gate 行仍是 `success` + 旧 baseline（`source_size=4096`, `updated_at=12:08:26`）。
-- 注：`checked` 包含复制后的复验，copied 对象会多计一次，因此 30 个对象显示 32；看 `copied`/`failed` 即可。
+- 注：上面的 `checked: 32` 是历史版本的重复计数（2 个 copied 对象各被算了两次）。
+  2026-12-24 起 `checked` 按唯一对象计数，同一用例的当前预期为 30；历史日志保留不改。
 
 **Run 3c — `--gate=on --check-all`**
 
@@ -1050,8 +1051,11 @@ job: failed, total=1, copied=0, failed=1
    `src_updated` 与 `dst_missing` 绕过白名单，仍会进明细。
 4. **scan job 计数**：`scan_jobs.sync_jobs` 的 `copied_objects` 实际写的是 matches 数（30），`deleted_objects` 写 missing 数；
    `--scan-single` 仍用 `sync_jobs` 的 total_objects。以 README 表结构/代码为准。
-5. **`--check-all` 的 checked 计数会多计**：copied 对象会在 check + 复制后复验出现两次（30 对象显示 32）；看 `copied` 而非 `checked`。
-6. **exit 1 的 FATAL 路径**：main 捕获 Sync 错误并打印 FATAL；退出码是自动化唯一可靠信号。
+5. **`--check-all` 的 checked 计数重复问题已于 2026-12-24 修复**：历史 `checked: 32` 是复制对象被计数两次造成的；
+   当前 `checked/checkedBytes` 按本轮成功完成校验的唯一对象计数，复制后复验仍执行但不重复累加。
+6. **信号 job 计数完整性已于 2026-12-24 修复**：`EndJob(failed)` 现在带 `failed_objects/deleted_objects`，不再把它们写成 0；
+   但信号读取的是 worker 停止前的时点快照，且不写 lost 明细。中断后最终验收应重跑并看新 job。
+7. **exit 1 的 FATAL 路径**：main 捕获 Sync 错误并打印 FATAL；退出码是自动化唯一可靠信号。
 
 ---
 

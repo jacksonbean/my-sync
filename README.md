@@ -764,7 +764,16 @@ CREATE TABLE IF NOT EXISTS `<jobs_db>`.`sync_jobs` (
 | `total_objects` 等 6 个计数 | 汇总计数，**运行中每 10 秒原位更新一次**（只改计数，不动 `status`/`end_time`） |
 | `status` | `running` / `completed` / `failed` |
 
-> `failed` 的判定：出现失败对象、lost 对象、`dst_missing` 或 `src_updated` 任一情况即记 `failed`。
+> 计数口径（按当前代码）：
+> - `total_objects` 与日志 `Found` 相同，是本轮纳入处理范围的源对象加已看到的 `extra`，
+>   **不是纯源端对象数**；会受排除规则、`--limit` 和 checkpoint 续跑范围影响。续跑只统计本轮实际处理量，不回填上一轮计数。
+> - `failed_objects` 只包含 `failed` 对象，**不含 lost、`src_updated`、`dst_missing`**；`skipped_objects` 则包含后两者的跳过项。
+>   因此判断 job 成败要看 `status`，不能只看 `failed_objects`。`src-updated`/`dst-missing` 与日志 `skipped` 也不是互斥项。
+> - `checked` 表示本轮成功完成校验的唯一对象数：`--check-all` 复制后的复验仍执行，但不再重复增加 `checked/checkedBytes`。
+> - 信号中断的 `EndJob` 会写 total/copied/skipped/failed/deleted/bytes（包含 `failed`、`deleted`），
+>   但读取发生在 worker 停止前，仍是**时点快照**；中断收尾不写 lost 明细。要最终验收应重跑并看新 job。
+
+> `failed` 的判定：出现失败对象、lost 对象、`dst_missing`、`src_updated` 或 DB 收尾失败等情况即记 `failed`。
 
 #### 2. `<data_db>.objects_<job_id>` —— 每次运行一张表
 
@@ -1961,6 +1970,17 @@ cp juicefs README.md "dist/$NAME/"
 - **本轮自动化验证**：`go test ./pkg/sync/... ./pkg/object/... ./cmd/... -count=1`、
   `go test -race ./pkg/sync/... ./pkg/object/... -count=1`、`go vet ./pkg/sync/... ./pkg/object/... ./cmd/...`
   均通过；macOS arm64 与 Windows amd64 的 `-tags nogspt` 构建通过。未重跑真实 MySQL/MinIO，也未做 Windows 真机验收。
+
+### 2026-12-24 统计计数修复
+
+- **`checked/checkedBytes` 不再因 `--check-all` 多计**：复制前校验正常计数，复制后内容复验仍执行，
+  但用 `countChecked=false` 调用 `checkSum`，同一对象只计一次；`--check-new` 的复制后校验仍正常计数。
+  回归测试 `TestCheckAllCountsCheckedObjectOnce`。
+- **信号 job 不再把 failed/deleted 写成 0**：新增 `signalJobInfo()` 统一填充 total、copied、skipped、failed、
+  deleted、bytes，供信号 `EndJob(failed)` 使用。回归测试 `TestSignalJobInfoIncludesAllCounters`。
+  信号计数仍是 worker 停止前的时点快照，且不写 lost 明细，中断后最终验收应重跑。
+- **本轮验证**：完整单测 `go test ./pkg/sync/... ./pkg/object/... ./cmd/... -count=1`、竞态检测
+  `go test -race ./pkg/sync/... ./pkg/object/... -count=1`、`go vet` 及 macOS/Windows `nogspt` 构建均通过。
 
 ### 历史修复摘记（2026-06 审查）
 
